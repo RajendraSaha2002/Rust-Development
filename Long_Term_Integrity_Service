@@ -1,0 +1,587 @@
+
+use ml_dsa::signature::{Keypair, Signer, Verifier};
+use ml_dsa::Generate;
+use ml_dsa::KeyExport;
+use ml_dsa::{MlDsa65, Signature, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256, Sha384};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+const CHUNK: usize = 1024 * 1024;
+const LIMIT: usize = 64 * 1024 * 1024;
+const VERSION: u8 = 1;
+type H = [u8; 48];
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum HashAlg {
+    Sha256,
+    Sha384,
+}
+impl HashAlg {
+    fn id(self) -> u8 {
+        match self {
+            Self::Sha256 => 1,
+            Self::Sha384 => 2,
+        }
+    }
+    fn parse(s: &str) -> io::Result<Self> {
+        match s {
+            "sha256" => Ok(Self::Sha256),
+            "sha384" => Ok(Self::Sha384),
+            _ => Err(invalid("hash must be sha256 or sha384")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA-256",
+            Self::Sha384 => "SHA-384",
+        }
+    }
+    fn hash(self, b: &[u8]) -> H {
+        let mut h = [0; 48];
+        match self {
+            Self::Sha256 => h[..32].copy_from_slice(&Sha256::digest(b)),
+            Self::Sha384 => h.copy_from_slice(&Sha384::digest(b)),
+        };
+        h
+    }
+    fn len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+        }
+    }
+}
+fn invalid(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
+fn put(out: &mut Vec<u8>, b: &[u8]) -> io::Result<()> {
+    let n = u32::try_from(b.len()).map_err(|_| invalid("field too large"))?;
+    out.extend(n.to_be_bytes());
+    out.extend(b);
+    Ok(())
+}
+struct Decoder<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+impl<'a> Decoder<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let e = self
+            .p
+            .checked_add(n)
+            .ok_or_else(|| invalid("length overflow"))?;
+        let b = self
+            .b
+            .get(self.p..e)
+            .ok_or_else(|| invalid("truncated evidence"))?;
+        self.p = e;
+        Ok(b)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn blob(&mut self) -> io::Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        if n > LIMIT {
+            return Err(invalid("field limit exceeded"));
+        }
+        self.take(n)
+    }
+    fn end(self) -> io::Result<()> {
+        if self.p == self.b.len() {
+            Ok(())
+        } else {
+            Err(invalid("trailing evidence bytes"))
+        }
+    }
+}
+fn hash_leaf(alg: HashAlg, data: &[u8]) -> H {
+    let mut v = vec![0];
+    v.extend(data);
+    alg.hash(&v)
+}
+fn hash_node(alg: HashAlg, l: &H, r: &H) -> H {
+    let mut v = vec![1];
+    v.extend(&l[..alg.len()]);
+    v.extend(&r[..alg.len()]);
+    alg.hash(&v)
+}
+fn merkle_root(alg: HashAlg, mut leaves: Vec<H>) -> io::Result<H> {
+    if leaves.is_empty() {
+        leaves.push(hash_leaf(alg, b""));
+    }
+    while leaves.len() > 1 {
+        let mut next = Vec::new();
+        for pair in leaves.chunks(2) {
+            next.push(hash_node(alg, &pair[0], pair.get(1).unwrap_or(&pair[0])))
+        }
+        leaves = next;
+    }
+    Ok(leaves[0])
+}
+fn stream_digest<R: Read>(reader: &mut R, alg: HashAlg) -> io::Result<(H, u64, u64)> {
+    let mut leaves = Vec::new();
+    let mut buf = vec![0; CHUNK];
+    let mut bytes = 0u64;
+    let mut chunks = 0u64;
+    loop {
+        let mut used = 0;
+        while used < CHUNK {
+            let n = reader.read(&mut buf[used..])?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+        }
+        if used == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(used as u64)
+            .ok_or_else(|| invalid("input size overflow"))?;
+        chunks += 1;
+        let mut input = Vec::with_capacity(16 + used);
+        input.extend(chunks.to_be_bytes());
+        input.extend((used as u64).to_be_bytes());
+        input.extend(&buf[..used]);
+        leaves.push(hash_leaf(alg, &input));
+        if used < CHUNK {
+            break;
+        }
+    }
+    Ok((merkle_root(alg, leaves)?, bytes, chunks))
+}
+#[derive(Clone, Debug)]
+struct Generation {
+    year: u32,
+    hash: HashAlg,
+    root: H,
+    root_len: u8,
+    previous: H,
+    signature: Vec<u8>,
+}
+#[derive(Clone, Debug)]
+struct Evidence {
+    document_id: Vec<u8>,
+    generations: Vec<Generation>,
+}
+impl Evidence {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        if self.generations.len() > 64 || self.document_id.len() > 256 {
+            return Err(invalid("evidence limits exceeded"));
+        }
+        let mut o = b"ERSLAB01".to_vec();
+        put(&mut o, &self.document_id)?;
+        o.push(VERSION);
+        o.push(self.generations.len() as u8);
+        for g in &self.generations {
+            o.extend(g.year.to_be_bytes());
+            o.push(g.hash.id());
+            o.push(g.root_len);
+            o.extend(g.root);
+            o.extend(g.previous);
+            put(&mut o, &g.signature)?;
+        }
+        Ok(o)
+    }
+    fn decode(b: &[u8]) -> io::Result<Self> {
+        let mut d = Decoder { b, p: 0 };
+        if d.take(8)? != b"ERSLAB01" {
+            return Err(invalid("unknown evidence format"));
+        }
+        let id = d.blob()?.to_vec();
+        if id.len() > 256 || d.u8()? != VERSION {
+            return Err(invalid("unsupported evidence version"));
+        }
+        let count = d.u8()? as usize;
+        if count == 0 || count > 64 {
+            return Err(invalid("invalid generation count"));
+        }
+        let mut generations = Vec::new();
+        for _ in 0..count {
+            let year = d.u32()?;
+            let hash = match d.u8()? {
+                1 => HashAlg::Sha256,
+                2 => HashAlg::Sha384,
+                _ => return Err(invalid("unknown hash algorithm")),
+            };
+            let root_len = d.u8()?;
+            if root_len as usize != hash.len() {
+                return Err(invalid("hash length mismatch"));
+            }
+            let root = d.take(48)?.try_into().unwrap();
+            let previous = d.take(48)?.try_into().unwrap();
+            let signature = d.blob()?.to_vec();
+            generations.push(Generation {
+                year,
+                hash,
+                root,
+                root_len,
+                previous,
+                signature,
+            });
+        }
+        d.end()?;
+        Ok(Self {
+            document_id: id,
+            generations,
+        })
+    }
+}
+fn generation_message(id: &[u8], g: &Generation) -> Vec<u8> {
+    let mut v = b"ArchiveEvidenceTimestamp/v1".to_vec();
+    v.extend((id.len() as u32).to_be_bytes());
+    v.extend(id);
+    v.extend(g.year.to_be_bytes());
+    v.push(g.hash.id());
+    v.push(g.root_len);
+    v.extend(g.root);
+    v.extend(g.previous);
+    v
+}
+fn signed_generation(
+    id: &[u8],
+    year: u32,
+    alg: HashAlg,
+    root: H,
+    previous: H,
+    key: &SigningKey<MlDsa65>,
+) -> Generation {
+    let mut g = Generation {
+        year,
+        hash: alg,
+        root,
+        root_len: alg.len() as u8,
+        previous,
+        signature: Vec::new(),
+    };
+    let encoded = key.sign(&generation_message(id, &g)).encode();
+    g.signature = encoded.as_slice().to_vec();
+    g
+}
+fn verify(
+    e: &Evidence,
+    keys: &BTreeMap<u32, VerifyingKey<MlDsa65>>,
+    retired: &BTreeMap<HashAlg, u32>,
+) -> io::Result<()> {
+    if e.generations.is_empty() {
+        return Err(invalid("empty evidence chain"));
+    }
+    let mut prior_year = 0;
+    for (i, g) in e.generations.iter().enumerate() {
+        if g.year <= prior_year {
+            return Err(invalid("generation years must increase"));
+        }
+        if i > 0 {
+            let prior = Evidence {
+                document_id: e.document_id.clone(),
+                generations: e.generations[..i].to_vec(),
+            }
+                .encode()?;
+            if g.previous != g.hash.hash(&prior) {
+                return Err(invalid(
+                    "renewal does not cover the complete earlier evidence",
+                ));
+            }
+        }
+        if retired.get(&g.hash).is_some_and(|y| g.year >= *y) {
+            return Err(invalid("timestamp created after hash algorithm retirement"));
+        }
+        let key = keys
+            .get(&g.year)
+            .ok_or_else(|| invalid("untrusted TSA key generation"))?;
+        let sig = Signature::<MlDsa65>::try_from(g.signature.as_slice())
+            .map_err(|_| invalid("invalid ML-DSA signature encoding"))?;
+        key.verify(&generation_message(&e.document_id, g), &sig)
+            .map_err(|_| invalid("timestamp signature invalid"))?;
+        prior_year = g.year;
+    }
+    Ok(())
+}
+fn root_for<R: Read>(r: &mut R, alg: HashAlg) -> io::Result<(H, u64, u64)> {
+    stream_digest(r, alg)
+}
+fn renew<R: Read>(
+    e: &mut Evidence,
+    reader: &mut R,
+    year: u32,
+    alg: HashAlg,
+    key: &SigningKey<MlDsa65>,
+) -> io::Result<(H, u64, u64)> {
+    let (root, bytes, chunks) = root_for(reader, alg)?;
+    let previous = if e.generations.is_empty() {
+        [0; 48]
+    } else {
+        let prior = e.encode()?;
+        alg.hash(&prior)
+    };
+    let g = signed_generation(&e.document_id, year, alg, root, previous, key);
+    e.generations.push(g);
+    Ok((root, bytes, chunks))
+}
+fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = parent.join(format!(".ers-{}.tmp", hex::encode(rand_seed())));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&temp, path)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+fn rand_seed() -> [u8; 8] {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut h = Sha256::new();
+    h.update(t.to_be_bytes());
+    h.update(std::process::id().to_be_bytes());
+    h.finalize()[..8].try_into().unwrap()
+}
+fn read_key(path: &Path) -> io::Result<SigningKey<MlDsa65>> {
+    let b = fs::read(path)?;
+    if b.len() != 32 {
+        return Err(invalid("ML-DSA seed must be 32 bytes"));
+    }
+    let seed = ml_dsa::Seed::try_from(b.as_slice()).map_err(|_| invalid("bad ML-DSA seed"))?;
+    Ok(SigningKey::from_seed(&seed))
+}
+fn keygen(path: &Path) -> io::Result<()> {
+    let key = SigningKey::<MlDsa65>::generate();
+    atomic_write(path, &key.to_bytes())
+}
+fn demo(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    let first = dir.join("tsa-2030.seed");
+    let second = dir.join("tsa-2040.seed");
+    keygen(&first)?;
+    keygen(&second)?;
+    let k1 = read_key(&first)?;
+    let k2 = read_key(&second)?;
+    let mut trust = BTreeMap::new();
+    trust.insert(2030, k1.verifying_key());
+    trust.insert(2040, k2.verifying_key());
+    let retired = BTreeMap::from([(HashAlg::Sha256, 2040)]);
+    let sample = vec![b'R'; CHUNK * 2 + 17];
+    let mut evidence = Evidence {
+        document_id: b"archive-record-001".to_vec(),
+        generations: vec![],
+    };
+    let (root, bytes, chunks) = renew(
+        &mut evidence,
+        &mut sample.as_slice(),
+        2030,
+        HashAlg::Sha256,
+        &k1,
+    )?;
+    println!(
+        "Initial timestamp: year=2030 algorithm=SHA-256 chunks={chunks} bytes={bytes} root={}",
+        hex::encode(&root[..32])
+    );
+    verify(&evidence, &trust, &BTreeMap::new()).map_err(|e| io::Error::other(e.to_string()))?;
+    let old = evidence.generations[0].clone();
+    let (root, bytes, chunks) = renew(
+        &mut evidence,
+        &mut sample.as_slice(),
+        2040,
+        HashAlg::Sha384,
+        &k2,
+    )?;
+    println!(
+        "Renewal timestamp: year=2040 algorithm=SHA-384 chunks={chunks} bytes={bytes} root={}",
+        hex::encode(&root)
+    );
+    verify(&evidence, &trust, &retired).map_err(|e| io::Error::other(e.to_string()))?;
+    println!(
+        "Chain verified across retired SHA-256 generation. Old generation retained: {}",
+        evidence.generations[0].root == old.root
+    );
+    atomic_write(&dir.join("record.erslab"), &evidence.encode()?)?;
+    println!("Wrote evidence record to {}", dir.display());
+    Ok(())
+}
+fn hash_name(s: &str) -> io::Result<HashAlg> {
+    HashAlg::parse(s)
+}
+fn verify_command(args: &[String]) -> io::Result<()> {
+    if args.len() < 3 {
+        return Err(invalid(
+            "verify requires an evidence file and at least one YEAR=KEY trusted signer",
+        ));
+    }
+    let evidence = Evidence::decode(&fs::read(&args[1])?)?;
+    let mut trusted = BTreeMap::new();
+    let mut retired = BTreeMap::new();
+    for argument in &args[2..] {
+        if let Some(policy) = argument.strip_prefix("retire:") {
+            let (name, year) = policy
+                .split_once('=')
+                .ok_or_else(|| invalid("retirement must be retire:sha256=YEAR"))?;
+            let alg = hash_name(name)?;
+            let year = year.parse().map_err(|_| invalid("bad retirement year"))?;
+            if retired.insert(alg, year).is_some() {
+                return Err(invalid("duplicate retirement policy"));
+            }
+        } else {
+            let (year, path) = argument
+                .split_once('=')
+                .ok_or_else(|| invalid("trusted signer must be YEAR=KEY_PATH"))?;
+            let year: u32 = year
+                .parse()
+                .map_err(|_| invalid("bad trusted signer year"))?;
+            let key = read_key(Path::new(path))?;
+            if trusted.insert(year, key.verifying_key()).is_some() {
+                return Err(invalid("duplicate trusted signer year"));
+            }
+        }
+    }
+    verify(&evidence, &trusted, &retired)?;
+    println!(
+        "Evidence valid: {} timestamp generations, ID {}.",
+        evidence.generations.len(),
+        String::from_utf8_lossy(&evidence.document_id)
+    );
+    for generation in evidence.generations {
+        println!(
+            "  {} {} root={}...",
+            generation.year,
+            generation.hash.name(),
+            hex::encode(&generation.root[..generation.root_len as usize])
+        );
+    }
+    Ok(())
+}
+fn run() -> io::Result<()> {
+    let a: Vec<String> = env::args().skip(1).collect();
+    match a.first().map(String::as_str) {
+        Some("keygen") if a.len() == 2 => keygen(Path::new(&a[1])),
+        Some("stamp") if a.len() == 6 => {
+            let mut doc = File::open(&a[1])?;
+            let key = read_key(Path::new(&a[2]))?;
+            let alg = hash_name(&a[3])?;
+            let year = a[4].parse().map_err(|_| invalid("year must be integer"))?;
+            let mut e = Evidence {
+                document_id: a[5].as_bytes().to_vec(),
+                generations: vec![],
+            };
+            let (_, n, c) = renew(&mut e, &mut doc, year, alg, &key)?;
+            atomic_write(Path::new("evidence.erslab"), &e.encode()?)?;
+            println!("Stamped {n} bytes in {c} chunks using {}", alg.name());
+            Ok(())
+        }
+        Some("demo") if a.len() == 2 => demo(Path::new(&a[1])),
+        Some("verify") => verify_command(&a),
+        _ => {
+            println!("Archive evidence renewal lab\n  keygen TSA.seed\n  stamp DOCUMENT TSA.seed sha256 YEAR DOCUMENT-ID\n  verify EVIDENCE YEAR=KEY [YEAR=KEY ...] [retire:sha256=YEAR]\n  demo NEW-DIRECTORY\n  cargo test");
+            Ok(())
+        }
+    }
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn empty_stream_has_root() {
+        let (root, b, c) = stream_digest(&mut &b""[..], HashAlg::Sha256).unwrap();
+        assert_eq!(b, 0);
+        assert_eq!(c, 0);
+        assert_ne!(root, [0; 48]);
+    }
+    #[test]
+    fn streaming_chunk_boundaries() {
+        for n in [1, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK * 2 + 17] {
+            let v = vec![0x55; n];
+            let (root, b, c) = stream_digest(&mut v.as_slice(), HashAlg::Sha384).unwrap();
+            assert_eq!(b, n as u64);
+            assert_eq!(c, ((n + CHUNK - 1) / CHUNK) as u64);
+            assert_ne!(root, [0; 48]);
+        }
+    }
+    #[test]
+    fn generations_sign_and_renew() {
+        let a = SigningKey::<MlDsa65>::generate();
+        let b = SigningKey::<MlDsa65>::generate();
+        let mut keys = BTreeMap::new();
+        keys.insert(2030, a.verifying_key());
+        keys.insert(2040, b.verifying_key());
+        let mut e = Evidence {
+            document_id: b"case".to_vec(),
+            generations: vec![],
+        };
+        renew(
+            &mut e,
+            &mut b"large enough".as_slice(),
+            2030,
+            HashAlg::Sha256,
+            &a,
+        )
+            .unwrap();
+        renew(
+            &mut e,
+            &mut b"large enough".as_slice(),
+            2040,
+            HashAlg::Sha384,
+            &b,
+        )
+            .unwrap();
+        verify(&e, &keys, &BTreeMap::from([(HashAlg::Sha256, 2040)])).unwrap();
+        assert!(verify(&e, &keys, &BTreeMap::from([(HashAlg::Sha384, 2040)])).is_err());
+        let mut bad = e.clone();
+        bad.generations[1].previous[0] ^= 1;
+        assert!(verify(&bad, &keys, &BTreeMap::new()).is_err());
+    }
+    #[test]
+    fn tampering_fails_signature() {
+        let k = SigningKey::<MlDsa65>::generate();
+        let mut keys = BTreeMap::new();
+        keys.insert(1, k.verifying_key());
+        let mut e = Evidence {
+            document_id: b"x".to_vec(),
+            generations: vec![],
+        };
+        renew(&mut e, &mut b"data".as_slice(), 1, HashAlg::Sha256, &k).unwrap();
+        verify(&e, &keys, &BTreeMap::new()).unwrap();
+        e.generations[0].year = 2;
+        assert!(verify(&e, &keys, &BTreeMap::new()).is_err());
+    }
+    #[test]
+    fn evidence_roundtrip() {
+        let k = SigningKey::<MlDsa65>::generate();
+        let mut e = Evidence {
+            document_id: b"x".to_vec(),
+            generations: vec![],
+        };
+        renew(&mut e, &mut b"data".as_slice(), 1, HashAlg::Sha256, &k).unwrap();
+        let d = Evidence::decode(&e.encode().unwrap()).unwrap();
+        assert_eq!(e.generations.len(), d.generations.len());
+        assert_eq!(e.document_id, d.document_id);
+    }
+}
