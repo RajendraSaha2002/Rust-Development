@@ -1,0 +1,1069 @@
+
+
+
+
+
+
+
+
+
+
+
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fmt::Write as FmtWrite;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_DNS: usize = 65_535;
+const UDP_DEFAULT: usize = 1_232;
+const DNS_A: u16 = 1;
+const DNS_OPT: u16 = 41;
+const EXP_SIGNATURE: u16 = 65_400;
+const EXP_PROOF: u16 = 65_401;
+const EXP_CHAIN: u16 = 65_402;
+const EXP_COOKIE_OPTION: u16 = 65_001; // NOT RFC 7873 cookie option
+const LAMPORT_BITS: usize = 256;
+const HASH_SIZE: usize = 32;
+const LAMPORT_SIGNATURE_SIZE: usize = LAMPORT_BITS * HASH_SIZE;
+const SEED: &[u8] = b"EDUCATIONAL-ONLY-fixed-seed-v1-not-secret";
+
+type Digest = [u8; 32];
+type Result<T> = std::result::Result<T, String>;
+
+// =========================== SHA-256 =======================================
+// Self-contained SHA-256 implementation (FIPS 180-4), kept here to avoid crates.
+// This is a teaching implementation, not hardened cryptographic library code.
+const SHA_K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,
+    0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,
+    0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,
+    0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,
+    0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,
+    0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+    0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,
+    0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x6c0e00bf,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,
+    0xc67178f2,
+];
+
+fn sha256(bytes: &[u8]) -> Digest {
+    let mut h: [u32; 8] = [
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+    ];
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut padded = bytes.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 { padded.push(0); }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, c) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        for i in 16..64 {
+            let a = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let b = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(a).wrapping_add(w[i-7]).wrapping_add(b);
+        }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut v] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let t1 = v.wrapping_add(s1).wrapping_add(choose)
+                .wrapping_add(SHA_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            v = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (dst, val) in h.iter_mut().zip([a,b,c,d,e,f,g,v]) {
+            *dst = dst.wrapping_add(val);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[4*i..4*i+4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn tagged_hash(label: &[u8], parts: &[&[u8]]) -> Digest {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(label.len() as u32).to_be_bytes());
+    b.extend_from_slice(label);
+    for part in parts {
+        b.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        b.extend_from_slice(part);
+    }
+    sha256(&b)
+}
+fn digest_hex(d: &Digest) -> String {
+    let mut s = String::with_capacity(64);
+    for b in d { let _ = write!(s, "{b:02x}"); }
+    s
+}
+fn digest_bit(d: &Digest, i: usize) -> usize {
+    ((d[i/8] >> (7-(i%8))) & 1) as usize
+}
+
+// ========================= LAMPORT ONE-TIME SIGNATURE ======================
+// A public key consists of 512 independently derived 32-byte hash commitments.
+// A signature reveals exactly 256 preimages (8192 bytes). A key MUST be used
+// only once; this demo assigns a unique logical key per (zone, owner, epoch).
+// Changing a message and re-signing with the same key violates OTS security.
+#[derive(Clone)]
+struct LamportPublic { chunks: Vec<Digest> }
+#[derive(Clone)]
+struct LamportSecret { domain: Vec<u8> }
+
+impl LamportSecret {
+    fn new(domain: &[u8]) -> Self { Self { domain: domain.to_vec() } }
+    fn element(&self, index: usize, bit: usize) -> Digest {
+        let i = (index as u16).to_be_bytes();
+        tagged_hash(b"lamport-secret-element", &[SEED, &self.domain, &i, &[bit as u8]])
+    }
+    fn public(&self) -> LamportPublic {
+        let mut chunks = Vec::with_capacity(512);
+        for i in 0..LAMPORT_BITS {
+            for bit in 0..2 {
+                chunks.push(sha256(&self.element(i, bit)));
+            }
+        }
+        LamportPublic { chunks }
+    }
+    fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let hash = tagged_hash(b"lamport-message", &[message]);
+        let mut signature = Vec::with_capacity(LAMPORT_SIGNATURE_SIZE);
+        for i in 0..LAMPORT_BITS {
+            signature.extend_from_slice(&self.element(i, digest_bit(&hash, i)));
+        }
+        signature
+    }
+}
+impl LamportPublic {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+        if self.chunks.len() != 512 || signature.len() != LAMPORT_SIGNATURE_SIZE {
+            return false;
+        }
+        let hash = tagged_hash(b"lamport-message", &[message]);
+        for i in 0..LAMPORT_BITS {
+            let start = i * 32;
+            let element = &signature[start..start+32];
+            if sha256(element) != self.chunks[2*i + digest_bit(&hash, i)] {
+                return false;
+            }
+        }
+        true
+    }
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(512*32);
+        for chunk in &self.chunks { b.extend_from_slice(chunk); }
+        b
+    }
+    fn fingerprint(&self) -> Digest {
+        tagged_hash(b"lamport-public-key", &[&self.bytes()])
+    }
+}
+
+// ============================== MERKLE TREE ================================
+// Leaf commitment: H(domain separation || canonical owner || type || RDATA).
+// Internal commitment: H(domain separation || left child || right child).
+// Odd levels duplicate the last node. A proof also carries tree position.
+#[derive(Clone, Debug)]
+struct MerkleProof { index: u32, siblings: Vec<Digest> }
+struct MerkleTree { levels: Vec<Vec<Digest>> }
+impl MerkleTree {
+    fn new(leaves: &[Digest]) -> Result<Self> {
+        if leaves.is_empty() { return Err("empty Merkle tree".into()); }
+        let mut levels = vec![leaves.to_vec()];
+        while levels.last().map_or(0, |x| x.len()) > 1 {
+            let prior = levels.last().ok_or("tree state")?;
+            let mut next = Vec::with_capacity((prior.len() + 1) / 2);
+            for pair in prior.chunks(2) {
+                let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+                next.push(tagged_hash(b"merkle-node", &[&pair[0], &right]));
+            }
+            levels.push(next);
+        }
+        Ok(Self { levels })
+    }
+    fn root(&self) -> Digest { self.levels.last().unwrap()[0] }
+    fn proof(&self, leaf: usize) -> Result<MerkleProof> {
+        if leaf >= self.levels[0].len() { return Err("leaf index out of range".into()); }
+        let mut index = leaf;
+        let mut siblings = Vec::new();
+        for level in self.levels.iter().take(self.levels.len()-1) {
+            let sibling = index ^ 1;
+            siblings.push(*level.get(sibling).unwrap_or(&level[index]));
+            index /= 2;
+        }
+        Ok(MerkleProof { index: leaf as u32, siblings })
+    }
+    fn verify(leaf: Digest, proof: &MerkleProof, trusted_root: Digest) -> bool {
+        if proof.siblings.len() > 32 { return false; }
+        let mut current = leaf;
+        let mut index = proof.index;
+        for sibling in &proof.siblings {
+            current = if index & 1 == 0 {
+                tagged_hash(b"merkle-node", &[&current, sibling])
+            } else {
+                tagged_hash(b"merkle-node", &[sibling, &current])
+            };
+            index /= 2;
+        }
+        index == 0 && current == trusted_root
+    }
+}
+
+// ================================ ZONE =====================================
+#[derive(Clone, Debug)]
+struct ZoneRecord { name: String, address: Ipv4Addr }
+impl ZoneRecord {
+    fn canonical(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(self.name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&DNS_A.to_be_bytes());
+        b.extend_from_slice(&self.address.octets());
+        b
+    }
+    fn leaf_hash(&self) -> Digest {
+        tagged_hash(b"dns-zone-leaf", &[&self.canonical()])
+    }
+}
+struct Zone {
+    apex: String,
+    records: Vec<ZoneRecord>,
+    lookup: HashMap<String, usize>,
+    tree: MerkleTree,
+    signatures: Vec<Vec<u8>>,
+    public_keys: Vec<LamportPublic>,
+    // Educational chain: local parent anchor -> child-key commitment -> signature
+    parent_anchor: Digest,
+    child_commitment: Digest,
+}
+impl Zone {
+    fn sample(record_count: usize) -> Result<Self> {
+        if record_count == 0 || record_count > 1024 {
+            return Err("zone size must be between 1 and 1024".into());
+        }
+        let apex = "lab.test".to_string();
+        let mut records = Vec::new();
+        for i in 0..record_count {
+            let name = if i == 0 { "www.lab.test".to_string() }
+            else { format!("node{i}.lab.test") };
+            records.push(ZoneRecord {
+                name,
+                address: Ipv4Addr::new(192, 0, 2, (i % 200 + 1) as u8),
+            });
+        }
+        let tree = MerkleTree::new(&records.iter().map(|r| r.leaf_hash()).collect::<Vec<_>>())?;
+        let mut signatures = Vec::with_capacity(record_count);
+        let mut public_keys = Vec::with_capacity(record_count);
+        for rec in &records {
+            let key = LamportSecret::new(format!("{}::one-time::epoch-1", rec.name).as_bytes());
+            signatures.push(key.sign(&rec.canonical()));
+            public_keys.push(key.public());
+        }
+        let lookup = records.iter().enumerate()
+            .map(|(i,r)| (r.name.clone(), i)).collect::<HashMap<_,_>>();
+        // One locally pinned commitment authenticates this child's key-set.
+        // This is a conceptual DS/parent walk, NOT an RFC 4035 DS or DNSKEY RR.
+        let all_keys = public_keys.iter().flat_map(|pk| pk.bytes()).collect::<Vec<_>>();
+        let child_commitment = tagged_hash(b"child-zone-dnskey-set", &[&all_keys]);
+        let parent_anchor = tagged_hash(b"locally-trusted-parent", &[apex.as_bytes(), &child_commitment]);
+        Ok(Self { apex, records, lookup, tree, signatures, public_keys,
+            parent_anchor, child_commitment })
+    }
+    fn index(&self, owner: &str) -> Option<usize> { self.lookup.get(owner).copied() }
+    fn chain_valid(&self) -> bool {
+        let all_keys = self.public_keys.iter().flat_map(|pk| pk.bytes()).collect::<Vec<_>>();
+        let commitment = tagged_hash(b"child-zone-dnskey-set", &[&all_keys]);
+        let expected = tagged_hash(b"locally-trusted-parent", &[self.apex.as_bytes(), &commitment]);
+        commitment == self.child_commitment && expected == self.parent_anchor
+    }
+}
+
+// ============================ DNS WIRE FORMAT ==============================
+// No compression is emitted. The parser can safely skip compressed names and
+// rejects pointer loops, bad bounds, malformed OPT and invalid message sizes.
+#[derive(Clone, Debug)]
+struct Question { name: String, qtype: u16, qclass: u16 }
+#[derive(Clone, Debug)]
+struct WireRecord { name: String, rrtype: u16, class: u16, ttl: u32, data: Vec<u8> }
+#[derive(Clone, Debug)]
+struct Message {
+    id: u16, flags: u16, questions: Vec<Question>, answers: Vec<WireRecord>,
+    authority: Vec<WireRecord>, additional: Vec<WireRecord>,
+}
+impl Message {
+    fn empty(id: u16, flags: u16) -> Self {
+        Self { id, flags, questions: vec![], answers: vec![], authority: vec![], additional: vec![] }
+    }
+    fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        put16(&mut out, self.id);
+        put16(&mut out, self.flags);
+        for count in [self.questions.len(), self.answers.len(), self.authority.len(), self.additional.len()] {
+            put16(&mut out, u16::try_from(count).map_err(|_| "too many records")?);
+        }
+        for q in &self.questions {
+            encode_name(&q.name, &mut out)?;
+            put16(&mut out, q.qtype);
+            put16(&mut out, q.qclass);
+        }
+        for rr in self.answers.iter().chain(&self.authority).chain(&self.additional) {
+            encode_name(&rr.name, &mut out)?;
+            put16(&mut out, rr.rrtype);
+            put16(&mut out, rr.class);
+            put32(&mut out, rr.ttl);
+            put16(&mut out, u16::try_from(rr.data.len()).map_err(|_| "RDATA too large")?);
+            out.extend_from_slice(&rr.data);
+        }
+        if out.len() > MAX_DNS { return Err(format!("DNS message too large: {}", out.len())); }
+        Ok(out)
+    }
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 12 || bytes.len() > MAX_DNS { return Err("invalid DNS packet length".into()); }
+        let mut p = Reader::new(bytes);
+        let id = p.u16()?;
+        let flags = p.u16()?;
+        let qd = p.u16()? as usize;
+        let an = p.u16()? as usize;
+        let ns = p.u16()? as usize;
+        let ar = p.u16()? as usize;
+        if qd > 16 || an + ns + ar > 1024 { return Err("excessive record count".into()); }
+        let mut m = Message::empty(id, flags);
+        for _ in 0..qd {
+            m.questions.push(Question { name: p.name()?, qtype: p.u16()?, qclass: p.u16()? });
+        }
+        for _ in 0..an { m.answers.push(p.record()?); }
+        for _ in 0..ns { m.authority.push(p.record()?); }
+        for _ in 0..ar { m.additional.push(p.record()?); }
+        if p.pos != bytes.len() { return Err("trailing bytes in DNS message".into()); }
+        Ok(m)
+    }
+    fn edns_payload(&self) -> usize {
+        self.additional.iter().find(|r| r.rrtype == DNS_OPT)
+            .map_or(512, |r| (r.class as usize).clamp(512, 4096))
+    }
+    fn cookie(&self) -> Option<Vec<u8>> {
+        let opt = self.additional.iter().find(|r| r.rrtype == DNS_OPT)?;
+        let mut cursor = 0;
+        while cursor + 4 <= opt.data.len() {
+            let typ = u16::from_be_bytes([opt.data[cursor], opt.data[cursor+1]]);
+            let size = u16::from_be_bytes([opt.data[cursor+2], opt.data[cursor+3]]) as usize;
+            cursor += 4;
+            if cursor + size > opt.data.len() { return None; }
+            if typ == EXP_COOKIE_OPTION { return Some(opt.data[cursor..cursor+size].to_vec()); }
+            cursor += size;
+        }
+        None
+    }
+}
+fn put16(v: &mut Vec<u8>, n: u16) { v.extend_from_slice(&n.to_be_bytes()); }
+fn put32(v: &mut Vec<u8>, n: u32) { v.extend_from_slice(&n.to_be_bytes()); }
+fn encode_name(name: &str, out: &mut Vec<u8>) -> Result<()> {
+    if name == "." || name.is_empty() { out.push(0); return Ok(()); }
+    if name.len() > 253 { return Err("DNS name too long".into()); }
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(format!("invalid DNS label: {label:?}"));
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.to_ascii_lowercase().as_bytes());
+    }
+    out.push(0);
+    Ok(())
+}
+struct Reader<'a> { data: &'a [u8], pos: usize }
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or("integer overflow")?;
+        if end > self.data.len() { return Err("truncated DNS packet".into()); }
+        let s = &self.data[self.pos..end]; self.pos = end; Ok(s)
+    }
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?; Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?; Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn name(&mut self) -> Result<String> {
+        let mut labels = Vec::new();
+        let mut offset = self.pos;
+        let mut jumped = false;
+        let mut visits = 0;
+        let mut wire_length = 1usize;
+        loop {
+            visits += 1;
+            if visits > 128 { return Err("name compression cycle".into()); }
+            let len = *self.data.get(offset).ok_or("truncated DNS name")?;
+            if len & 0xc0 == 0xc0 {
+                let b2 = *self.data.get(offset+1).ok_or("truncated name pointer")?;
+                let ptr = (((len as usize) & 0x3f) << 8) | b2 as usize;
+                if ptr >= self.data.len() || ptr >= offset { return Err("invalid DNS compression pointer".into()); }
+                if !jumped { self.pos = offset + 2; jumped = true; }
+                offset = ptr;
+                continue;
+            }
+            if len & 0xc0 != 0 { return Err("unsupported DNS label encoding".into()); }
+            offset += 1;
+            if len == 0 {
+                if !jumped { self.pos = offset; }
+                break;
+            }
+            wire_length += len as usize + 1;
+            if wire_length > 255 { return Err("DNS name exceeds 255 bytes".into()); }
+            let end = offset + len as usize;
+            let bytes = self.data.get(offset..end).ok_or("short DNS label")?;
+            if !bytes.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-') {
+                return Err("non-ASCII or invalid DNS label".into());
+            }
+            labels.push(String::from_utf8_lossy(bytes).to_ascii_lowercase());
+            offset = end;
+        }
+        Ok(labels.join("."))
+    }
+    fn record(&mut self) -> Result<WireRecord> {
+        let name = self.name()?;
+        let rrtype = self.u16()?;
+        let class = self.u16()?;
+        let ttl = self.u32()?;
+        let n = self.u16()? as usize;
+        let data = self.take(n)?.to_vec();
+        Ok(WireRecord { name, rrtype, class, ttl, data })
+    }
+}
+fn option(cookie: Option<&[u8]>, payload: usize) -> WireRecord {
+    let mut data = Vec::new();
+    if let Some(c) = cookie {
+        put16(&mut data, EXP_COOKIE_OPTION);
+        put16(&mut data, c.len() as u16);
+        data.extend_from_slice(c);
+    }
+    WireRecord { name: String::new(), rrtype: DNS_OPT,
+        class: payload.clamp(512, 4096) as u16, ttl: 0x8000, data }
+}
+fn query(id: u16, name: &str, payload: usize, cookie: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut m = Message::empty(id, 0x0100);
+    m.questions.push(Question { name: name.to_ascii_lowercase(), qtype: DNS_A, qclass: 1 });
+    m.additional.push(option(cookie, payload));
+    m.to_bytes()
+}
+
+// ============================ SERVER RESPONSE ==============================
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Mode { Lamport, Merkle }
+impl Mode {
+    fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "lamport" | "pq" | "signature" => Ok(Self::Lamport),
+            "merkle" | "aggregate" => Ok(Self::Merkle),
+            _ => Err("mode must be 'lamport' or 'merkle'".into()),
+        }
+    }
+}
+fn rr(name: &str, rrtype: u16, data: Vec<u8>) -> WireRecord {
+    WireRecord { name: name.into(), rrtype, class: 1, ttl: 300, data }
+}
+fn proof_wire(proof: &MerkleProof) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&proof.index.to_be_bytes());
+    put16(&mut b, u16::try_from(proof.siblings.len()).map_err(|_| "large proof")?);
+    for sibling in &proof.siblings { b.extend_from_slice(sibling); }
+    Ok(b)
+}
+fn read_proof(bytes: &[u8]) -> Result<MerkleProof> {
+    if bytes.len() < 6 { return Err("short Merkle proof".into()); }
+    let idx = u32::from_be_bytes(bytes[0..4].try_into().map_err(|_| "index")?);
+    let count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if count > 32 || bytes.len() != 6 + count * 32 { return Err("invalid proof length".into()); }
+    let mut siblings = Vec::new();
+    for chunk in bytes[6..].chunks_exact(32) {
+        siblings.push(chunk.try_into().map_err(|_| "sibling")?);
+    }
+    Ok(MerkleProof { index: idx, siblings })
+}
+fn full_answer(zone: &Zone, request: &Message, mode: Mode) -> Result<Message> {
+    let q = request.questions.first().ok_or("no question")?;
+    let mut response = Message::empty(request.id, 0x8400 | (request.flags & 0x0100));
+    response.questions.push(q.clone());
+    if q.qclass != 1 || q.qtype != DNS_A {
+        response.flags |= 4; // NOTIMP
+        return Ok(response);
+    }
+    let Some(index) = zone.index(&q.name) else {
+        response.flags |= 3; // NXDOMAIN; negative proof not implemented
+        return Ok(response);
+    };
+    let record = &zone.records[index];
+    response.answers.push(rr(&record.name, DNS_A, record.address.octets().to_vec()));
+    match mode {
+        Mode::Lamport => {
+            response.answers.push(rr(&record.name, EXP_SIGNATURE, zone.signatures[index].clone()));
+            // Public-key transfer and signatures authenticated by a local trust
+            // anchor; key material itself is provisioned in this toy resolver.
+        }
+        Mode::Merkle => {
+            let proof = zone.tree.proof(index)?;
+            response.answers.push(rr(&record.name, EXP_PROOF, proof_wire(&proof)?));
+            response.answers.push(rr(&zone.apex, EXP_CHAIN, zone.tree.root().to_vec()));
+        }
+    }
+    Ok(response)
+}
+
+fn truncated_response(request: &Message) -> Result<Vec<u8>> {
+    let mut r = Message::empty(request.id, 0x8600 | (request.flags & 0x0100));
+    r.questions = request.questions.clone();
+    r.to_bytes()
+}
+#[derive(Default)]
+struct ServerCounters {
+    queries: u64, udp_sent: u64, tcp_sent: u64, truncated: u64,
+    rate_limited: u64, cookie_challenged: u64,
+}
+struct RateLimiter { events: HashMap<IpAddr, VecDeque<Instant>>, per_second: usize }
+impl RateLimiter {
+    fn new(per_second: usize) -> Self { Self { events: HashMap::new(), per_second } }
+    fn allow(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let queue = self.events.entry(ip).or_default();
+        while queue.front().map_or(false, |t| now.duration_since(*t) >= Duration::from_secs(1)) {
+            queue.pop_front();
+        }
+        if queue.len() >= self.per_second { return false; }
+        queue.push_back(now);
+        true
+    }
+}
+fn make_cookie(ip: IpAddr, id: u16) -> [u8; 8] {
+    let addr = ip.to_string();
+    let h = tagged_hash(b"educational-cookie", &[SEED, addr.as_bytes(), &id.to_be_bytes()]);
+    h[0..8].try_into().unwrap()
+}
+struct Server {
+    zone: Arc<Zone>, mode: Mode, limit: Mutex<RateLimiter>,
+    counters: Mutex<ServerCounters>, require_cookie: bool,
+}
+impl Server {
+    fn new(zone: Arc<Zone>, mode: Mode, rate: usize, require_cookie: bool) -> Self {
+        Self { zone, mode, limit: Mutex::new(RateLimiter::new(rate)),
+            counters: Mutex::new(ServerCounters::default()), require_cookie }
+    }
+    fn process_udp(&self, bytes: &[u8], source: SocketAddr) -> Result<Option<Vec<u8>>> {
+        let request = Message::parse(bytes)?;
+        if request.flags & 0x8000 != 0 { return Err("query QR flag set".into()); }
+        if request.questions.len() != 1 { return Err("exactly one question required".into()); }
+        let mut counters = self.counters.lock().map_err(|_| "counter lock")?;
+        counters.queries += 1;
+        let mut limiter = self.limit.lock().map_err(|_| "rate lock")?;
+        if !limiter.allow(source.ip()) {
+            counters.rate_limited += 1;
+            return Ok(None);
+        }
+        drop(limiter);
+        if self.require_cookie && request.cookie().as_deref() != Some(make_cookie(source.ip(), request.id).as_slice()) {
+            // Experimental token challenge: custom OPT option. Deliberately
+            // not claiming to implement RFC 7873 DNS COOKIE semantics.
+            counters.cookie_challenged += 1;
+            let mut response = Message::empty(request.id, 0x8400);
+            response.questions = request.questions.clone();
+            response.additional.push(option(Some(&make_cookie(source.ip(), request.id)), UDP_DEFAULT));
+            let b = response.to_bytes()?;
+            counters.udp_sent += b.len() as u64;
+            return Ok(Some(b));
+        }
+        let response = full_answer(&self.zone, &request, self.mode)?;
+        let limit = request.edns_payload();
+        let full = response.to_bytes()?;
+        let result = if full.len() > limit {
+            counters.truncated += 1;
+            truncated_response(&request)?
+        } else { full };
+        counters.udp_sent += result.len() as u64;
+        Ok(Some(result))
+    }
+    fn process_tcp(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let request = Message::parse(bytes)?;
+        if request.flags & 0x8000 != 0 || request.questions.len() != 1 {
+            return Err("invalid TCP DNS query".into());
+        }
+        let response = full_answer(&self.zone, &request, self.mode)?.to_bytes()?;
+        if let Ok(mut c) = self.counters.lock() { c.tcp_sent += response.len() as u64; }
+        Ok(response)
+    }
+}
+fn loopback_only(address: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = address.parse().map_err(|e| format!("bad host:port: {e}"))?;
+    if !addr.ip().is_loopback() { return Err("only 127.0.0.1 / ::1 allowed".into()); }
+    Ok(addr)
+}
+fn handle_tcp(mut stream: TcpStream, server: Arc<Server>) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(4))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(4))).map_err(|e| e.to_string())?;
+    for _ in 0..8 {
+        let mut size = [0u8; 2];
+        match stream.read_exact(&mut size) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof ||
+                e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => return Err(format!("TCP read length: {e}")),
+        }
+        let n = u16::from_be_bytes(size) as usize;
+        if n < 12 { return Err("invalid TCP DNS length".into()); }
+        let mut body = vec![0u8; n];
+        stream.read_exact(&mut body).map_err(|e| e.to_string())?;
+        let response = server.process_tcp(&body)?;
+        let size = u16::try_from(response.len()).map_err(|_| "response too large")?;
+        stream.write_all(&size.to_be_bytes()).map_err(|e| e.to_string())?;
+        stream.write_all(&response).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+fn serve(address: &str, mode: Mode) -> Result<()> {
+    let addr = loopback_only(address)?;
+    let zone = Arc::new(Zone::sample(32)?);
+    let require_cookie = env::var("PQDNS_COOKIE").ok().as_deref() == Some("1");
+    let rate = env::var("PQDNS_RRL").ok().and_then(|x| x.parse().ok()).unwrap_or(30);
+    let server = Arc::new(Server::new(zone, mode, rate, require_cookie));
+    let udp = UdpSocket::bind(addr).map_err(|e| e.to_string())?;
+    let tcp = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+    let for_tcp = Arc::clone(&server);
+    thread::spawn(move || {
+        for accepted in tcp.incoming() {
+            let Ok(stream) = accepted else { continue; };
+            if !stream.peer_addr().map_or(false, |p| p.ip().is_loopback()) { continue; }
+            let s = Arc::clone(&for_tcp);
+            thread::spawn(move || {
+                if let Err(e) = handle_tcp(stream, s) { eprintln!("TCP session: {e}"); }
+            });
+        }
+    });
+    println!("DNS experiment listening on {addr}, mode={mode:?}");
+    println!("Loopback-only. Zone: lab.test; first record www.lab.test.");
+    println!("RRL: {rate} queries/second per IP; cookie mode: {require_cookie}");
+    println!("Use another terminal: cargo run -- resolve {addr} www.lab.test {}",
+             if mode == Mode::Lamport { "lamport" } else { "merkle" });
+    println!("Ctrl+C to stop.");
+    let mut buf = [0u8; 4096];
+    loop {
+        let (len, src) = udp.recv_from(&mut buf).map_err(|e| e.to_string())?;
+        if !src.ip().is_loopback() { continue; }
+        match server.process_udp(&buf[..len], src) {
+            Ok(Some(response)) => {
+                if let Err(e) = udp.send_to(&response, src) { eprintln!("UDP send: {e}"); }
+            }
+            Ok(None) => {},
+            Err(e) => eprintln!("Rejected malformed UDP query from {src}: {e}"),
+        }
+    }
+}
+
+// ============================= STUB RESOLVER ===============================
+struct Resolution { name: String, address: Ipv4Addr, udp_bytes: usize,
+    tcp_bytes: usize, tcp_fallback: bool, validated: bool, chain: Vec<String> }
+fn validate(zone: &Zone, response: &Message, mode: Mode, owner: &str) -> Result<Ipv4Addr> {
+    if response.flags & 0x000f != 0 { return Err("DNS response contains error RCODE".into()); }
+    if response.flags & 0x0200 != 0 { return Err("truncated response cannot be validated".into()); }
+    if response.flags & 0x8000 == 0 { return Err("response QR flag missing".into()); }
+    if !zone.chain_valid() { return Err("parent -> child trust commitment failed".into()); }
+    let idx = zone.index(owner).ok_or("record not in locally trusted zone")?;
+    let arecord = response.answers.iter().find(|r| r.name == owner && r.rrtype == DNS_A)
+        .ok_or("A record missing")?;
+    if arecord.data.len() != 4 { return Err("invalid A RDATA length".into()); }
+    let address = Ipv4Addr::new(arecord.data[0], arecord.data[1], arecord.data[2], arecord.data[3]);
+    let received = ZoneRecord { name: owner.into(), address };
+    match mode {
+        Mode::Lamport => {
+            let sig = response.answers.iter().find(|r| r.name == owner && r.rrtype == EXP_SIGNATURE)
+                .ok_or("Lamport signature missing")?;
+            if !zone.public_keys[idx].verify(&received.canonical(), &sig.data) {
+                return Err("Lamport hash-based signature INVALID".into());
+            }
+        }
+        Mode::Merkle => {
+            let proof_rr = response.answers.iter().find(|r| r.name == owner && r.rrtype == EXP_PROOF)
+                .ok_or("Merkle proof missing")?;
+            let root_rr = response.answers.iter().find(|r| r.rrtype == EXP_CHAIN)
+                .ok_or("zone root record missing")?;
+            if root_rr.data.as_slice() != zone.tree.root().as_slice() { return Err("received Merkle root is not pinned".into()); }
+            let proof = read_proof(&proof_rr.data)?;
+            if proof.index as usize != idx || !MerkleTree::verify(received.leaf_hash(), &proof, zone.tree.root()) {
+                return Err("Merkle inclusion proof INVALID".into());
+            }
+        }
+    }
+    Ok(address)
+}
+fn resolve_network(address: &str, name: &str, mode: Mode) -> Result<Resolution> {
+    let server = loopback_only(address)?;
+    let zone = Zone::sample(32)?; // Demo trust anchor provisioned locally.
+    let id = 0x6a7cu16;
+    let mut request = query(id, name, UDP_DEFAULT, None)?;
+    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    socket.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+    let mut recv = [0u8; MAX_DNS];
+    let mut udp_total = 0;
+    let mut response = None;
+    for attempt in 0..2 {
+        socket.send_to(&request, server).map_err(|e| e.to_string())?;
+        let (n, src) = socket.recv_from(&mut recv).map_err(|e| format!("UDP: {e}"))?;
+        if src != server { return Err("unexpected response source".into()); }
+        udp_total += n;
+        let parsed = Message::parse(&recv[..n])?;
+        if parsed.id != id { return Err("transaction ID mismatch".into()); }
+        if parsed.cookie().is_some() && parsed.answers.is_empty() && attempt == 0 {
+            request = query(id, name, UDP_DEFAULT, parsed.cookie().as_deref())?;
+            continue;
+        }
+        response = Some(parsed);
+        break;
+    }
+    let mut response = response.ok_or("no answer after cookie challenge")?;
+    let fallback = (response.flags & 0x0200) != 0;
+    let mut tcp_bytes = 0;
+    if fallback {
+        let mut stream = TcpStream::connect_timeout(&server, Duration::from_secs(3))
+            .map_err(|e| format!("TCP connect: {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(4))).map_err(|e| e.to_string())?;
+        let len = u16::try_from(request.len()).map_err(|_| "query length")?;
+        stream.write_all(&len.to_be_bytes()).map_err(|e| e.to_string())?;
+        stream.write_all(&request).map_err(|e| e.to_string())?;
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let size = u16::from_be_bytes(header) as usize;
+        if size < 12 { return Err("invalid TCP reply length".into()); }
+        let mut bytes = vec![0u8; size];
+        stream.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        tcp_bytes = size + 2;
+        response = Message::parse(&bytes)?;
+        if response.id != id { return Err("TCP transaction ID mismatch".into()); }
+    }
+    let address = validate(&zone, &response, mode, &name.to_ascii_lowercase())?;
+    Ok(Resolution { name: name.into(), address, udp_bytes: udp_total,
+        tcp_bytes, tcp_fallback: fallback, validated: true, chain: vec![
+            "parent: local trust-anchor commitment".into(),
+            "child: key-set commitment checked".into(),
+            format!("record: {} proof checked", if mode == Mode::Lamport { "Lamport" } else { "Merkle" }),
+        ] })
+}
+
+// ======================== FRAGMENTATION AND METRICS ========================
+#[derive(Clone, Debug)]
+struct FragmentEstimate { payload: usize, ipv4_fragments: usize,
+    ipv6_fragments: usize, tcp_segments: usize }
+fn fragmentation(packet_bytes: usize, mtu: usize) -> FragmentEstimate {
+    // Estimates only; DNS UDP payload plus IPv4 20 B and UDP 8 B.
+    // IPv6 routers do not fragment transit packets, so this is an estimate
+    // of source-side fragment count IF IPv6 fragmentation were used.
+    let ipv4_chunk = ((mtu.saturating_sub(20) / 8) * 8).max(8);
+    let ipv6_chunk = ((mtu.saturating_sub(40 + 8) / 8) * 8).max(8);
+    let ipv4_fragments = (packet_bytes + 8 + ipv4_chunk - 1) / ipv4_chunk;
+    let ipv6_fragments = (packet_bytes + 8 + ipv6_chunk - 1) / ipv6_chunk;
+    let mss = mtu.saturating_sub(40).max(1);
+    let tcp_segments = (packet_bytes + mss - 1) / mss;
+    FragmentEstimate { payload: packet_bytes, ipv4_fragments, ipv6_fragments, tcp_segments }
+}
+fn local_request(zone: &Zone, mode: Mode, n: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let request = query(42, n, UDP_DEFAULT, None)?;
+    let response = full_answer(zone, &Message::parse(&request)?, mode)?.to_bytes()?;
+    Ok((request, response))
+}
+fn print_header() {
+    println!("\n============================================================");
+    println!(" POST-QUANTUM DNSSEC TRANSPORT SIZE LAB (EDUCATIONAL)");
+    println!("============================================================");
+}
+fn benchmark() -> Result<()> {
+    print_header();
+    println!("SHA-256, Lamport OTS, Merkle proofs, UDP 1232 B, MTU 1500 B");
+    println!("Lamport signature is {} bytes; public key is {} bytes.",
+             LAMPORT_SIGNATURE_SIZE, 512*32);
+    println!("\n{:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+             "Records", "Lamport", "Merkle", "L:amp", "M:amp", "L:IPfrags", "M:IPfrags");
+    for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+        let zone = Zone::sample(count)?;
+        let (req_l, resp_l) = local_request(&zone, Mode::Lamport, "www.lab.test")?;
+        let (req_m, resp_m) = local_request(&zone, Mode::Merkle, "www.lab.test")?;
+        let l = fragmentation(resp_l.len(), 1500);
+        let m = fragmentation(resp_m.len(), 1500);
+        println!("{:>8} {:>10} {:>10} {:>10.1} {:>10.1} {:>10} {:>10}",
+                 count, resp_l.len(), resp_m.len(), resp_l.len() as f64 / req_l.len() as f64,
+                 resp_m.len() as f64 / req_m.len() as f64, l.ipv4_fragments, m.ipv4_fragments);
+        // Both proposed responses must be verified, never just compared by size.
+        let parsed_l = Message::parse(&resp_l)?;
+        let parsed_m = Message::parse(&resp_m)?;
+        let a = validate(&zone, &parsed_l, Mode::Lamport, "www.lab.test")?;
+        let b = validate(&zone, &parsed_m, Mode::Merkle, "www.lab.test")?;
+        if a != b { return Err("validated modes disagree".into()); }
+    }
+    println!("\nL:IPfrags and M:IPfrags are hypothetical IPv4 fragments if sent whole over UDP.");
+    println!("The real simulated UDP server instead sets TC and expects TCP fallback.");
+    println!("Merkle proof size grows ~log2(number of records), but this model pins");
+    println!("its root out-of-band; production trust/distribution costs are omitted.");
+    Ok(())
+}
+
+// ======================== OFFLINE ABUSE SIMULATION =========================
+#[derive(Clone)]
+struct AttackScenario { queries: u64, clients: u64, query_size: usize,
+    response_size: usize, rate_limit: Option<u64>, cookies: bool,
+    cookies_present: bool, truncation: bool }
+#[derive(Debug)]
+struct AttackResult { requests: u64, replies: u64, query_bytes: u64,
+    response_bytes: u64, amplification: f64, prevented_bytes: u64 }
+fn simulate_attack(s: &AttackScenario) -> AttackResult {
+    // Pure arithmetic. No packet crafting, source spoofing, or network sends.
+    let clients = s.clients.max(1);
+    let total = s.queries;
+    let allowed = s.rate_limit.map_or(total, |rate| total.min(clients.saturating_mul(rate)));
+    let challenge = if s.cookies && !s.cookies_present { 85 } else { s.response_size };
+    let response_size = if s.truncation { challenge.min(75) } else { challenge };
+    let sent = allowed.saturating_mul(response_size as u64);
+    let potential = total.saturating_mul(s.response_size as u64);
+    let query_bytes = total.saturating_mul(s.query_size as u64);
+    AttackResult { requests: total, replies: allowed, query_bytes,
+        response_bytes: sent,
+        amplification: if query_bytes > 0 { sent as f64 / query_bytes as f64 } else { 0.0 },
+        prevented_bytes: potential.saturating_sub(sent) }
+}
+fn attack_lab() -> Result<()> {
+    print_header();
+    println!("OFFLINE DEFENDER MODEL — no real spoofed traffic generated.");
+    println!("Assumption: 10,000 synthetic requests in one second, 100 synthetic IPs.");
+    let zone = Zone::sample(32)?;
+    let (req, answer) = local_request(&zone, Mode::Lamport, "www.lab.test")?;
+    let base = AttackScenario { queries: 10_000, clients: 100,
+        query_size: req.len(), response_size: answer.len(), rate_limit: None,
+        cookies: false, cookies_present: false, truncation: false };
+    println!("Mode                    Replies     Outbound KB      Gain     Saved KB");
+    for (name, scenario) in [
+        ("Unsafe baseline", base.clone()),
+        ("TC enforcement", AttackScenario { truncation: true, ..base.clone() }),
+        ("RRL 10/IP", AttackScenario { rate_limit: Some(10), ..base.clone() }),
+        ("Cookie challenge", AttackScenario { cookies: true, ..base.clone() }),
+        ("All three", AttackScenario { rate_limit: Some(10), cookies: true, truncation: true, ..base.clone() }),
+    ] {
+        let r = simulate_attack(&scenario);
+        println!("{name:<23} {:>7} {:>13.1} {:>9.1}x {:>12.1}",
+                 r.replies, r.response_bytes as f64/1000.0, r.amplification,
+                 r.prevented_bytes as f64/1000.0);
+    }
+    println!("\nAmplification = modeled response bytes / modeled query bytes.");
+    println!("RRL is a simplified per-source, one-second counter; spoofing can weaken it.");
+    println!("Cookies are a *custom experimental challenge*, not RFC 7873 compliance.");
+    println!("A real TCP handshake also reduces UDP reflection opportunities.");
+    Ok(())
+}
+
+// ================================ DEMO =====================================
+fn demo() -> Result<()> {
+    print_header();
+    let zone = Zone::sample(32)?;
+    println!("Zone: {} / {} records", zone.apex, zone.records.len());
+    println!("Parent trust anchor: {}", digest_hex(&zone.parent_anchor));
+    println!("Child DNSKEY-set fingerprint: {}", digest_hex(&zone.child_commitment));
+    println!("Merkle root: {}", digest_hex(&zone.tree.root()));
+    println!("Chain of trust (SIMULATED):");
+    println!("  Local parent commitment -> child public-key set ->");
+    println!("  Lamport individual record OR pinned Merkle root -> record");
+    for mode in [Mode::Lamport, Mode::Merkle] {
+        let (q, r) = local_request(&zone, mode, "www.lab.test")?;
+        let response = Message::parse(&r)?;
+        let ip = validate(&zone, &response, mode, "www.lab.test")?;
+        let f = fragmentation(r.len(), 1500);
+        let udp_result = if r.len() > UDP_DEFAULT { "TC -> TCP" } else { "UDP fits" };
+        println!("\nMODE {mode:?}");
+        println!("  Address validated: {ip}");
+        println!("  Query bytes: {} / full response bytes: {}", q.len(), r.len());
+        println!("  Amplification (full-size theoretical): {:.2}x", r.len() as f64/q.len() as f64);
+        println!("  UDP outcome at {} B: {}", UDP_DEFAULT, udp_result);
+        println!("  1500-MTU hypothetical IPv4 fragments: {}", f.ipv4_fragments);
+        println!("  1500-MTU hypothetical IPv6 source fragments: {}", f.ipv6_fragments);
+        println!("  Rough TCP segments at MSS 1460: {}", f.tcp_segments);
+    }
+    // Tampering must fail in both signature systems.
+    for mode in [Mode::Lamport, Mode::Merkle] {
+        let (_, wire) = local_request(&zone, mode, "www.lab.test")?;
+        let mut response = Message::parse(&wire)?;
+        response.answers[0].data[3] ^= 0x01;
+        if validate(&zone, &response, mode, "www.lab.test").is_ok() {
+            return Err(format!("security failure: tamper accepted in {mode:?}"));
+        }
+    }
+    println!("\nTamper tests: forged A record REJECTED in both modes.");
+    println!("\nRun 'cargo run -- benchmark' and 'cargo run -- attack' for more.");
+    Ok(())
+}
+
+fn usage() {
+    println!("pq_dnssec_sim — Rust standard library only\n");
+    println!("Commands:");
+    println!("  cargo run -- demo");
+    println!("  cargo run -- benchmark");
+    println!("  cargo run -- attack");
+    println!("  cargo run -- serve 127.0.0.1:53535 lamport");
+    println!("  cargo run -- serve 127.0.0.1:53535 merkle");
+    println!("  cargo run -- resolve 127.0.0.1:53535 www.lab.test lamport");
+    println!("  cargo run -- resolve 127.0.0.1:53535 www.lab.test merkle");
+    println!("\nOptional server environment variables: PQDNS_RRL=30, PQDNS_COOKIE=1");
+    println!("WARNING: not production DNSSEC, ML-DSA, XMSS, RFC 7873 cookies, or a general resolver.");
+}
+fn run() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("demo") | None => demo(),
+        Some("benchmark") => benchmark(),
+        Some("attack") => attack_lab(),
+        Some("serve") => {
+            let address = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:53535");
+            let mode = Mode::parse(args.get(3).map(String::as_str).unwrap_or("lamport"))?;
+            serve(address, mode)
+        }
+        Some("resolve") => {
+            let address = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:53535");
+            let name = args.get(3).map(String::as_str).unwrap_or("www.lab.test");
+            let mode = Mode::parse(args.get(4).map(String::as_str).unwrap_or("lamport"))?;
+            let r = resolve_network(address, name, mode)?;
+            println!("VALIDATED {} => {}", r.name, r.address);
+            println!("UDP bytes {}, TCP bytes {}, fallback {}, validated {}",
+                     r.udp_bytes, r.tcp_bytes, r.tcp_fallback, r.validated);
+            for step in &r.chain { println!("  {step}"); }
+            Ok(())
+        }
+        Some("help") | Some("--help") | Some("-h") => { usage(); Ok(()) }
+        _ => { usage(); Err("unknown subcommand".into()) }
+    }
+}
+fn main() {
+    if let Err(e) = run() { eprintln!("ERROR: {e}"); std::process::exit(1); }
+}
+
+// =========================== AUTOMATED TESTS ===============================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sha256_vectors() {
+        assert_eq!(digest_hex(&sha256(b"")),
+                   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(digest_hex(&sha256(b"abc")),
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn lamport_sign_and_verify() {
+        let secret = LamportSecret::new(b"unit-test-key");
+        let pk = secret.public();
+        let signature = secret.sign(b"hello");
+        assert_eq!(signature.len(), 8192);
+        assert_eq!(pk.bytes().len(), 16384);
+        assert!(pk.verify(b"hello", &signature));
+        assert!(!pk.verify(b"different", &signature));
+        let mut changed = signature;
+        changed[77] ^= 1;
+        assert!(!pk.verify(b"hello", &changed));
+    }
+    #[test]
+    fn merkle_proof_all_leaves_and_tamper() {
+        for count in 1..16 {
+            let leaves = (0..count).map(|i| sha256(&[i as u8])).collect::<Vec<_>>();
+            let tree = MerkleTree::new(&leaves).unwrap();
+            for (i, leaf) in leaves.iter().enumerate() {
+                let proof = tree.proof(i).unwrap();
+                assert!(MerkleTree::verify(*leaf, &proof, tree.root()));
+                assert!(!MerkleTree::verify(sha256(b"tampered"), &proof, tree.root()));
+                let roundtrip = read_proof(&proof_wire(&proof).unwrap()).unwrap();
+                assert!(MerkleTree::verify(*leaf, &roundtrip, tree.root()));
+            }
+        }
+    }
+    #[test]
+    fn dns_wire_roundtrip_and_malformed_input() {
+        let req = query(123, "www.lab.test", 1232, None).unwrap();
+        let parsed = Message::parse(&req).unwrap();
+        assert_eq!(parsed.questions[0].name, "www.lab.test");
+        assert_eq!(parsed.id, 123);
+        assert_eq!(parsed.edns_payload(), 1232);
+        assert_eq!(parsed.to_bytes().unwrap(), req);
+        assert!(Message::parse(&req[..8]).is_err());
+        assert!(query(1, "invalid..name", 1232, None).is_err());
+    }
+    #[test]
+    fn validating_both_modes() {
+        let zone = Zone::sample(8).unwrap();
+        for mode in [Mode::Lamport, Mode::Merkle] {
+            let (q,r) = local_request(&zone, mode, "www.lab.test").unwrap();
+            assert!(q.len() < 1232);
+            let parsed = Message::parse(&r).unwrap();
+            assert_eq!(validate(&zone, &parsed, mode, "www.lab.test").unwrap(),
+                       Ipv4Addr::new(192, 0, 2, 1));
+            let mut forged = parsed;
+            forged.answers[0].data[0] ^= 1;
+            assert!(validate(&zone, &forged, mode, "www.lab.test").is_err());
+        }
+    }
+    #[test]
+    fn truncation_and_server_logic() {
+        let zone = Arc::new(Zone::sample(16).unwrap());
+        let src: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let request = query(123, "www.lab.test", 1232, None).unwrap();
+        let lamport = Server::new(Arc::clone(&zone), Mode::Lamport, 100, false);
+        let reply = lamport.process_udp(&request, src).unwrap().unwrap();
+        assert!(Message::parse(&reply).unwrap().flags & 0x0200 != 0);
+        let full = lamport.process_tcp(&request).unwrap();
+        assert!(full.len() > 1232);
+        let merkle = Server::new(Arc::clone(&zone), Mode::Merkle, 100, false);
+        let reply = merkle.process_udp(&request, src).unwrap().unwrap();
+        assert_eq!(Message::parse(&reply).unwrap().flags & 0x0200, 0);
+    }
+    #[test]
+    fn cookie_challenge_and_limits() {
+        let zone = Arc::new(Zone::sample(2).unwrap());
+        let src: SocketAddr = "127.0.0.1:23456".parse().unwrap();
+        let server = Server::new(zone, Mode::Merkle, 2, true);
+        let request = query(12, "www.lab.test", 1232, None).unwrap();
+        let challenge = server.process_udp(&request, src).unwrap().unwrap();
+        let cookie = Message::parse(&challenge).unwrap().cookie().unwrap();
+        let authenticated = query(12, "www.lab.test", 1232, Some(&cookie)).unwrap();
+        let accepted = server.process_udp(&authenticated, src).unwrap().unwrap();
+        assert!(!Message::parse(&accepted).unwrap().answers.is_empty());
+        assert!(server.process_udp(&authenticated, src).unwrap().is_none());
+    }
+    #[test]
+    fn offline_mitigation_reduces_traffic() {
+        let b = AttackScenario { queries: 10000, clients: 100, query_size: 64,
+            response_size: 8500, rate_limit: None, cookies: false,
+            cookies_present: false, truncation: false };
+        let baseline = simulate_attack(&b);
+        let hardened = simulate_attack(&AttackScenario { rate_limit: Some(10), cookies: true,
+            truncation: true, ..b });
+        assert!(hardened.response_bytes < baseline.response_bytes);
+        assert!(hardened.amplification < baseline.amplification);
+    }
+    #[test]
+    fn loopback_guard() {
+        assert!(loopback_only("127.0.0.1:53535").is_ok());
+        assert!(loopback_only("8.8.8.8:53").is_err());
+    }
+    #[test]
+    fn deterministic_key_set() {
+        let a = Zone::sample(2).unwrap();
+        let b = Zone::sample(2).unwrap();
+        assert_eq!(a.parent_anchor, b.parent_anchor);
+        assert_eq!(a.tree.root(), b.tree.root());
+        assert_eq!(a.public_keys[0].fingerprint(), b.public_keys[0].fingerprint());
+    }
+}
+
+
+
