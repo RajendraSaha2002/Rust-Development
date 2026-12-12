@@ -1,0 +1,949 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// -------------------------------------------------------------------------
+// Limits and protocol labels. All protocol labels separate cryptographic uses.
+// -------------------------------------------------------------------------
+const VERSION: u8 = 1;
+const MSG_HELLO: u8 = 0x10;
+const MSG_COOKIE: u8 = 0x11;
+const MSG_HELLO_COOKIE: u8 = 0x12;
+const MSG_OFFER: u8 = 0x13;
+const MSG_FINISH: u8 = 0x14;
+const MSG_ACK: u8 = 0x15;
+const MSG_PING: u8 = 0x20;
+const MSG_PONG: u8 = 0x21;
+const DATA_MAGIC: [u8; 4] = *b"RSL1";
+const CTRL_MAGIC: [u8; 4] = *b"RSC1";
+const KEY_FILE_MAGIC: &str = "RSL-PSK-V1";
+const NONCE_LEN: usize = 32;
+const TAG_LEN: usize = 16;
+const MAX_DATAGRAM: usize = 1500;
+const MAX_DATA_PLAINTEXT: usize = 1150;
+const DEFAULT_ROTATE: u64 = 120;
+const REKEY_RETRY: Duration = Duration::from_millis(800);
+const MAX_ATTEMPTS: usize = 6;
+const PENDING_TTL: Duration = Duration::from_secs(20);
+const COOKIE_SLOT_SECS: u64 = 30;
+const MAX_PENDING: usize = 128;
+const MAX_PEER_SILENCE: Duration = Duration::from_secs(45);
+const KEEPALIVE: Duration = Duration::from_secs(10);
+
+fn ioerr(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut difference = 0u8;
+    for (x, y) in a.iter().zip(b) { difference |= x ^ y; }
+    difference == 0
+}
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes { out.push_str(&format!("{:02x}", b)); }
+    out
+}
+fn hex_decode(text: &str) -> io::Result<Vec<u8>> {
+    if text.len() % 2 != 0 { return Err(ioerr("hex input has an odd number of digits")); }
+    let mut v = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| ioerr("bad hex characters"))?;
+        v.push(u8::from_str_radix(s, 16).map_err(|_| ioerr("invalid hex"))?);
+    }
+    Ok(v)
+}
+fn arr32(input: &[u8]) -> io::Result<[u8; 32]> {
+    input.try_into().map_err(|_| ioerr("expected 32 bytes"))
+}
+fn put_u64(v: u64, out: &mut Vec<u8>) { out.extend_from_slice(&v.to_be_bytes()); }
+fn read_u64(data: &[u8]) -> io::Result<u64> {
+    Ok(u64::from_be_bytes(data.try_into().map_err(|_| ioerr("invalid u64"))?))
+}
+fn with_label(label: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut data = Vec::from(label);
+    for p in parts { data.extend_from_slice(&(p.len() as u64).to_be_bytes()); data.extend_from_slice(p); }
+    data
+}
+
+// Cryptographic random entropy MUST come from the OS, never a timestamp PRNG.
+// /dev/urandom is Unix-only; Windows uses BCryptGenRandom via the OS API.
+#[cfg(unix)]
+fn random_fill(out: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom")?.read_exact(out)
+}
+#[cfg(windows)]
+fn random_fill(out: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(algorithm: *mut core::ffi::c_void, buffer: *mut u8,
+                           length: u32, flags: u32) -> i32;
+    }
+    if out.len() > u32::MAX as usize { return Err(ioerr("random buffer too large")); }
+    // 0x00000002: BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+    let rc = unsafe { BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), out.len() as u32, 2) };
+    if rc == 0 { Ok(()) } else { Err(ioerr(format!("BCryptGenRandom failed: {rc:#x}"))) }
+}
+#[cfg(not(any(unix, windows)))]
+fn random_fill(_out: &mut [u8]) -> io::Result<()> {
+    Err(ioerr("OS cryptographic random generator is unavailable"))
+}
+fn random32() -> io::Result<[u8; 32]> {
+    let mut x = [0; 32]; random_fill(&mut x)?; Ok(x)
+}
+fn random16() -> io::Result<[u8; 16]> {
+    let mut x = [0; 16]; random_fill(&mut x)?; Ok(x)
+}
+
+// -------------------------------------------------------------------------
+// SHA-256 from FIPS 180-4, kept here solely for the educational constraint.
+// -------------------------------------------------------------------------
+const SHA256_K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+];
+fn sha256(message: &[u8]) -> [u8; 32] {
+    let mut h = [0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+    let mut data = Vec::with_capacity(message.len() + 72);
+    data.extend_from_slice(message);
+    data.push(0x80);
+    while data.len() % 64 != 56 { data.push(0); }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i*4..i*4+4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh) =
+            (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25);
+            let ch = (e & f)^(!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22);
+            let maj = (a & b)^(a & c)^(b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh=g;g=f;f=e;e=d.wrapping_add(t1);d=c;c=b;b=a;a=t1.wrapping_add(t2);
+        }
+        for (x,y) in h.iter_mut().zip([a,b,c,d,e,f,g,hh]) { *x=x.wrapping_add(y); }
+    }
+    let mut result = [0u8; 32];
+    for (i,word) in h.iter().enumerate() { result[i*4..i*4+4].copy_from_slice(&word.to_be_bytes()); }
+    result
+}
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 { block[..32].copy_from_slice(&sha256(key)); }
+    else { block[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    let mut outer = Vec::with_capacity(96);
+    for b in &block { inner.push(b ^ 0x36); outer.push(b ^ 0x5c); }
+    outer.extend_from_slice(&sha256(&inner));
+    sha256(&outer)
+}
+fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] { hmac_sha256(salt, ikm) }
+fn hkdf_expand(prk: &[u8; 32], info: &[u8], length: usize) -> io::Result<Vec<u8>> {
+    if length > 255 * 32 { return Err(ioerr("HKDF output too long")); }
+    let mut okm = Vec::with_capacity(length);
+    let mut t = Vec::new();
+    for counter in 1u8..=255 {
+        if okm.len() >= length { break; }
+        let mut input = Vec::with_capacity(t.len() + info.len() + 1);
+        input.extend_from_slice(&t);
+        input.extend_from_slice(info);
+        input.push(counter);
+        t = hmac_sha256(prk, &input).to_vec();
+        okm.extend_from_slice(&t);
+    }
+    okm.truncate(length);
+    Ok(okm)
+}
+
+// -------------------------------------------------------------------------
+// ChaCha20 stream cipher. RFC 8439 quarter-round and 96-bit nonce format.
+// -------------------------------------------------------------------------
+fn quarter_round(x: &mut [u32; 16], a:usize, b:usize, c:usize, d:usize) {
+    x[a]=x[a].wrapping_add(x[b]); x[d]^=x[a];x[d]=x[d].rotate_left(16);
+    x[c]=x[c].wrapping_add(x[d]); x[b]^=x[c];x[b]=x[b].rotate_left(12);
+    x[a]=x[a].wrapping_add(x[b]); x[d]^=x[a];x[d]=x[d].rotate_left(8);
+    x[c]=x[c].wrapping_add(x[d]); x[b]^=x[c];x[b]=x[b].rotate_left(7);
+}
+fn chacha_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let constants = [0x61707865,0x3320646e,0x79622d32,0x6b206574];
+    let mut state = [0u32; 16];
+    state[..4].copy_from_slice(&constants);
+    for i in 0..8 { state[4+i] = u32::from_le_bytes(key[i*4..i*4+4].try_into().unwrap()); }
+    state[12] = counter;
+    for i in 0..3 { state[13+i] = u32::from_le_bytes(nonce[i*4..i*4+4].try_into().unwrap()); }
+    let mut x = state;
+    for _ in 0..10 {
+        quarter_round(&mut x,0,4,8,12);quarter_round(&mut x,1,5,9,13);
+        quarter_round(&mut x,2,6,10,14);quarter_round(&mut x,3,7,11,15);
+        quarter_round(&mut x,0,5,10,15);quarter_round(&mut x,1,6,11,12);
+        quarter_round(&mut x,2,7,8,13);quarter_round(&mut x,3,4,9,14);
+    }
+    let mut out = [0u8;64];
+    for i in 0..16 { out[i*4..i*4+4].copy_from_slice(&x[i].wrapping_add(state[i]).to_le_bytes()); }
+    out
+}
+fn chacha_xor(key:&[u8;32], nonce:&[u8;12], initial_counter:u32, data:&[u8]) -> io::Result<Vec<u8>> {
+    if (data.len() as u64).div_ceil(64) > (u32::MAX as u64 - initial_counter as u64 + 1) {
+        return Err(ioerr("ChaCha20 block counter would wrap"));
+    }
+    let mut out = Vec::with_capacity(data.len());
+    for (i,chunk) in data.chunks(64).enumerate() {
+        let block=chacha_block(key, initial_counter + i as u32, nonce);
+        for (j,byte) in chunk.iter().enumerate() { out.push(byte ^ block[j]); }
+    }
+    Ok(out)
+}
+
+// -------------------------------------------------------------------------
+// Poly1305 MAC: 5 x 26-bit limbs and u64 intermediates (RFC 8439).
+// This is an educational reference, not constant-time audited production code.
+// -------------------------------------------------------------------------
+fn load32(input:&[u8]) -> u64 { u32::from_le_bytes(input[..4].try_into().unwrap()) as u64 }
+fn poly1305(message:&[u8], key:&[u8;32]) -> [u8;16] {
+    let t0=load32(&key[0..4]);let t1=load32(&key[4..8]);
+    let t2=load32(&key[8..12]);let t3=load32(&key[12..16]);
+    let r0=t0 & 0x3ffffff;
+    let r1=((t0>>26)|(t1<<6)) & 0x3ffff03;
+    let r2=((t1>>20)|(t2<<12)) & 0x3ffc0ff;
+    let r3=((t2>>14)|(t3<<18)) & 0x3f03fff;
+    let r4=(t3>>8) & 0x00fffff;
+    let s1=r1*5;let s2=r2*5;let s3=r3*5;let s4=r4*5;
+    let (mut h0,mut h1,mut h2,mut h3,mut h4)=(0u64,0u64,0u64,0u64,0u64);
+    for chunk in message.chunks(16) {
+        let mut block=[0u8;17];block[..chunk.len()].copy_from_slice(chunk);
+        block[chunk.len()]=1;
+        let b0=load32(&block[0..4]);let b1=load32(&block[4..8]);
+        let b2=load32(&block[8..12]);let b3=load32(&block[12..16]);
+        h0+= b0 & 0x3ffffff;
+        h1+= ((b0>>26)|(b1<<6))&0x3ffffff;
+        h2+= ((b1>>20)|(b2<<12))&0x3ffffff;
+        h3+= ((b2>>14)|(b3<<18))&0x3ffffff;
+        h4+= ((b3>>8)|((block[16] as u64)<<24))&0x3ffffff;
+        let d0=h0*r0+h1*s4+h2*s3+h3*s2+h4*s1;
+        let d1=h0*r1+h1*r0+h2*s4+h3*s3+h4*s2;
+        let d2=h0*r2+h1*r1+h2*r0+h3*s4+h4*s3;
+        let d3=h0*r3+h1*r2+h2*r1+h3*r0+h4*s4;
+        let d4=h0*r4+h1*r3+h2*r2+h3*r1+h4*r0;
+        let mut c=d0>>26;h0=d0&0x3ffffff;
+        let d1=d1+c;c=d1>>26;h1=d1&0x3ffffff;
+        let d2=d2+c;c=d2>>26;h2=d2&0x3ffffff;
+        let d3=d3+c;c=d3>>26;h3=d3&0x3ffffff;
+        let d4=d4+c;c=d4>>26;h4=d4&0x3ffffff;
+        h0+=c*5;c=h0>>26;h0&=0x3ffffff;h1+=c;
+    }
+    let mut c=h1>>26;h1&=0x3ffffff;h2+=c;
+    c=h2>>26;h2&=0x3ffffff;h3+=c;
+    c=h3>>26;h3&=0x3ffffff;h4+=c;
+    c=h4>>26;h4&=0x3ffffff;h0+=c*5;
+    c=h0>>26;h0&=0x3ffffff;h1+=c;
+    // Select h or h-p without branching on secret data.
+    let mut g0=h0+5;c=g0>>26;g0&=0x3ffffff;
+    let mut g1=h1+c;c=g1>>26;g1&=0x3ffffff;
+    let mut g2=h2+c;c=g2>>26;g2&=0x3ffffff;
+    let mut g3=h3+c;c=g3>>26;g3&=0x3ffffff;
+    let g4=(h4+c).wrapping_sub(1<<26);
+    let mask=(g4>>63).wrapping_sub(1);
+    let nmask=!mask;
+    h0=(h0&nmask)|(g0&mask);h1=(h1&nmask)|(g1&mask);
+    h2=(h2&nmask)|(g2&mask);h3=(h3&nmask)|(g3&mask);
+    h4=(h4&nmask)|(g4&mask);
+    let f0=(h0|(h1<<26)) as u32 as u64;
+    let f1=((h1>>6)|(h2<<20)) as u32 as u64;
+    let f2=((h2>>12)|(h3<<14)) as u32 as u64;
+    let f3=((h3>>18)|(h4<<8)) as u32 as u64;
+    let mut out=[0u8;16];
+    let mut x=f0+load32(&key[16..20]);out[..4].copy_from_slice(&(x as u32).to_le_bytes());
+    x=f1+load32(&key[20..24])+(x>>32);out[4..8].copy_from_slice(&(x as u32).to_le_bytes());
+    x=f2+load32(&key[24..28])+(x>>32);out[8..12].copy_from_slice(&(x as u32).to_le_bytes());
+    x=f3+load32(&key[28..32])+(x>>32);out[12..16].copy_from_slice(&(x as u32).to_le_bytes());
+    out
+}
+fn poly_input(aad:&[u8], ciphertext:&[u8]) -> Vec<u8> {
+    let mut d=Vec::with_capacity(aad.len()+ciphertext.len()+48);
+    d.extend_from_slice(aad);
+    while d.len()%16!=0 { d.push(0); }
+    d.extend_from_slice(ciphertext);
+    while d.len()%16!=0 { d.push(0); }
+    d.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    d.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    d
+}
+fn aead_encrypt(key:&[u8;32], nonce:&[u8;12], aad:&[u8], plaintext:&[u8]) -> io::Result<Vec<u8>> {
+    let block0=chacha_block(key,0,nonce);
+    let mut polykey=[0u8;32];polykey.copy_from_slice(&block0[..32]);
+    let mut cipher=chacha_xor(key,nonce,1,plaintext)?;
+    let tag=poly1305(&poly_input(aad,&cipher),&polykey);
+    cipher.extend_from_slice(&tag);
+    Ok(cipher)
+}
+fn aead_decrypt(key:&[u8;32], nonce:&[u8;12], aad:&[u8], input:&[u8]) -> io::Result<Vec<u8>> {
+    if input.len()<TAG_LEN { return Err(ioerr("encrypted message has no tag")); }
+    let (ciphertext,tag)=input.split_at(input.len()-TAG_LEN);
+    let block0=chacha_block(key,0,nonce);
+    let mut polykey=[0u8;32];polykey.copy_from_slice(&block0[..32]);
+    let calculated=poly1305(&poly_input(aad,ciphertext),&polykey);
+    if !ct_eq(&calculated,tag) { return Err(ioerr("AEAD authentication failed")); }
+    chacha_xor(key,nonce,1,ciphertext)
+}
+
+// -------------------------------------------------------------------------
+// Project credentials. `init` generates a shared 256-bit root PSK. In this
+// demonstration both peers already share it: this is NOT a public-key KEM.
+// -------------------------------------------------------------------------
+fn read_root(path:&Path) -> io::Result<[u8;32]> {
+    let content=fs::read_to_string(path)?;
+    let raw=hex_decode(content.trim())?;
+    arr32(&raw)
+}
+fn restrict_file(_path:&Path) -> io::Result<()> {
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(_path,fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+fn secure_write(path:&Path, bytes:&[u8]) -> io::Result<()> {
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut suffix=[0u8;8];random_fill(&mut suffix)?;
+    let tmp=parent.join(format!(".rsl-{}.tmp",hex_encode(&suffix)));
+    let result=(|| {
+        let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600); }
+        let mut f=opts.open(&tmp)?;
+        f.write_all(bytes)?;f.sync_all()?;
+        drop(f);
+        // Windows rename does not replace an existing file atomically.
+        #[cfg(windows)] { if path.exists() { fs::remove_file(path)?; } }
+        fs::rename(&tmp,path)?;
+        restrict_file(path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _=fs::remove_file(&tmp); }
+    result
+}
+fn command_init(path:&Path) -> io::Result<()> {
+    if path.exists() { return Err(ioerr("root file exists; refusing to overwrite")); }
+    let key=random32()?;
+    secure_write(path,format!("{}\n",hex_encode(&key)).as_bytes())?;
+    println!("[init] created root PSK file {} (do not commit/share publicly)",path.display());
+    println!("[init] distribute the SAME file securely to both lab peers");
+    Ok(())
+}
+fn kem_style_secret(root:&[u8;32], initiator_nonce:&[u8;32], responder_nonce:&[u8;32], epoch:u64) -> [u8;32] {
+    // IMPORTANT: educational placeholder, not a PQ KEM.
+    // An adversary obtaining the root PSK can reconstruct all session keys.
+    let transcript=with_label(b"rsl/toy-kem-style/v1",&[initiator_nonce,responder_nonce,&epoch.to_be_bytes()]);
+    hmac_sha256(root,&transcript)
+}
+fn derive_session(root:&[u8;32], inonce:&[u8;32], rnonce:&[u8;32], epoch:u64) -> io::Result<[u8;32]> {
+    let toy=kem_style_secret(root,inonce,rnonce,epoch);
+    let salt=sha256(&with_label(b"rsl/hkdf-salt/v1",&[inonce,rnonce]));
+    let prk=hkdf_extract(&salt,&toy);
+    arr32(&hkdf_expand(&prk,b"rsl/psk-for-data-tunnel/v1",32)?)
+}
+fn transcript_mac(root:&[u8;32], purpose:&[u8], inonce:&[u8;32], rnonce:&[u8;32], epoch:u64) -> [u8;16] {
+    let data=with_label(purpose,&[inonce,rnonce,&epoch.to_be_bytes()]);
+    let h=hmac_sha256(root,&data);
+    let mut out=[0u8;16];out.copy_from_slice(&h[..16]);out
+}
+fn cookie(secret:&[u8;32], addr:&SocketAddr, nonce:&[u8;32], slot:u64) -> [u8;16] {
+    let addr_string=addr.to_string();
+    let bytes=with_label(b"rsl/cookie/v1",&[addr_string.as_bytes(),nonce,&slot.to_be_bytes()]);
+    let mac=hmac_sha256(secret,&bytes);
+    let mut out=[0u8;16];out.copy_from_slice(&mac[..16]);out
+}
+fn cookie_valid(secret:&[u8;32], addr:&SocketAddr, nonce:&[u8;32], supplied:&[u8]) -> bool {
+    let slot=unix_seconds()/COOKIE_SLOT_SECS;
+    ct_eq(&cookie(secret,addr,nonce,slot),supplied) ||
+        (slot>0 && ct_eq(&cookie(secret,addr,nonce,slot-1),supplied))
+}
+
+// -------------------------------------------------------------------------
+// PSK exchange file. Contains current and previous key for a short rollover
+// interval. Never print the key to the terminal.
+// -------------------------------------------------------------------------
+#[derive(Clone,Debug)]
+struct KeyRecord { generation:u64, key:[u8;32], created:u64 }
+#[derive(Clone,Debug)]
+struct KeyRing { current:KeyRecord, previous:Option<KeyRecord> }
+fn serialize_ring(r:&KeyRing) -> String {
+    let mut s=format!("{}\ncurrent {} {} {}\n",KEY_FILE_MAGIC,r.current.generation,
+                      r.current.created,hex_encode(&r.current.key));
+    if let Some(p)=&r.previous {
+        s.push_str(&format!("previous {} {} {}\n",p.generation,p.created,hex_encode(&p.key)));
+    }
+    s
+}
+fn parse_record(line:&str, expected:&str) -> io::Result<KeyRecord> {
+    let fields:Vec<_>=line.split_whitespace().collect();
+    if fields.len()!=4 || fields[0]!=expected { return Err(ioerr("malformed key record")); }
+    let generation=fields[1].parse().map_err(|_|ioerr("bad generation"))?;
+    let created=fields[2].parse().map_err(|_|ioerr("bad key timestamp"))?;
+    let key=arr32(&hex_decode(fields[3])?)?;
+    Ok(KeyRecord{generation,key,created})
+}
+fn parse_ring(input:&str)->io::Result<KeyRing> {
+    let mut lines=input.lines();
+    if lines.next()!=Some(KEY_FILE_MAGIC) {return Err(ioerr("unknown PSK file version"));}
+    let current=parse_record(lines.next().ok_or_else(||ioerr("missing current key"))?,"current")?;
+    let previous=match lines.next() {Some(l)=>Some(parse_record(l,"previous")?),None=>None};
+    if lines.next().is_some() {return Err(ioerr("too many key records"));}
+    Ok(KeyRing{current,previous})
+}
+fn read_ring(path:&Path)->io::Result<KeyRing> {parse_ring(&fs::read_to_string(path)?)}
+fn publish_key(path:&Path, new:KeyRecord) -> io::Result<()> {
+    let old=read_ring(path).ok();
+    if let Some(ref ring)=old {
+        if ring.current.generation>new.generation {return Err(ioerr("out-of-order key generation"));}
+        if ring.current.generation==new.generation {
+            if ct_eq(&ring.current.key,&new.key) { return Ok(()); }
+            return Err(ioerr("conflicting key material for the same generation"));
+        }
+    }
+    let previous=old.map(|ring|ring.current);
+    secure_write(path,serialize_ring(&KeyRing{current:new,previous}).as_bytes())
+}
+
+// -------------------------------------------------------------------------
+// Small framed control messages. The UDP cookie challenge is deliberately
+// <= incoming datagram size. Message MAC uses the previously shared root.
+// -------------------------------------------------------------------------
+fn ctrl(typ:u8, body:&[u8]) -> Vec<u8> {
+    let mut msg=Vec::with_capacity(6+body.len());
+    msg.extend_from_slice(&CTRL_MAGIC);msg.push(VERSION);msg.push(typ);
+    msg.extend_from_slice(body);msg
+}
+fn parse_ctrl(packet:&[u8]) -> io::Result<(u8,&[u8])> {
+    if packet.len()<6 || packet[..4]!=CTRL_MAGIC || packet[4]!=VERSION {return Err(ioerr("bad control header"));}
+    Ok((packet[5],&packet[6..]))
+}
+fn hello_packet(nonce:&[u8;32]) -> Vec<u8> {ctrl(MSG_HELLO,nonce)}
+fn cookie_packet(token:&[u8;16]) -> Vec<u8> {ctrl(MSG_COOKIE,token)}
+fn hello_cookie_packet(root:&[u8;32],nonce:&[u8;32],token:&[u8;16]) -> Vec<u8> {
+    let mut body=Vec::with_capacity(64);body.extend_from_slice(nonce);body.extend_from_slice(token);
+    let tag=hmac_sha256(root,&with_label(b"rsl/hello-cookie-auth/v1",&[nonce,token]));
+    body.extend_from_slice(&tag[..16]);ctrl(MSG_HELLO_COOKIE,&body)
+}
+fn offer_packet(root:&[u8;32],inonce:&[u8;32],rnonce:&[u8;32],generation:u64) -> Vec<u8> {
+    let mut body=Vec::with_capacity(56);body.extend_from_slice(rnonce);put_u64(generation,&mut body);
+    body.extend_from_slice(&transcript_mac(root,b"rsl/offer/v1",inonce,rnonce,generation));
+    ctrl(MSG_OFFER,&body)
+}
+fn finish_packet(root:&[u8;32],inonce:&[u8;32],rnonce:&[u8;32],generation:u64) -> Vec<u8> {
+    let mut body=Vec::with_capacity(56);body.extend_from_slice(inonce);put_u64(generation,&mut body);
+    body.extend_from_slice(&transcript_mac(root,b"rsl/finish/v1",inonce,rnonce,generation));
+    ctrl(MSG_FINISH,&body)
+}
+fn ack_packet(root:&[u8;32],inonce:&[u8;32],rnonce:&[u8;32],generation:u64) -> Vec<u8> {
+    let mut body=Vec::with_capacity(24);put_u64(generation,&mut body);
+    body.extend_from_slice(&transcript_mac(root,b"rsl/ack/v1",inonce,rnonce,generation));
+    ctrl(MSG_ACK,&body)
+}
+fn ping_packet(root:&[u8;32],kind:u8,sequence:u64)->Vec<u8> {
+    let mut body=Vec::with_capacity(24);put_u64(sequence,&mut body);
+    let label=if kind==MSG_PING {b"rsl/ping/v1".as_slice()} else {b"rsl/pong/v1".as_slice()};
+    let mac=hmac_sha256(root,&with_label(label,&[&sequence.to_be_bytes()]));
+    body.extend_from_slice(&mac[..16]);ctrl(kind,&body)
+}
+fn validate_ping(root:&[u8;32],kind:u8,body:&[u8])->Option<u64> {
+    if body.len()!=24 {return None;}
+    let seq=read_u64(&body[..8]).ok()?;
+    let expected=ping_packet(root,kind,seq);
+    if ct_eq(&expected[6..],body) {Some(seq)} else {None}
+}
+#[derive(Clone)]
+struct Pending { inonce:[u8;32],rnonce:[u8;32],generation:u64,created:Instant }
+
+fn responder(listen:SocketAddr,root:[u8;32],secret:[u8;32],key_file:PathBuf,rotate:u64)->io::Result<()> {
+    let socket=UdpSocket::bind(listen)?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    println!("[responder] control={} key_file={} rotate={}s",listen,key_file.display(),rotate);
+    let mut pending:HashMap<SocketAddr,Pending>=HashMap::new();
+    let mut last_seen:HashMap<SocketAddr,Instant>=HashMap::new();
+    let mut buf=[0u8;MAX_DATAGRAM];
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((size,addr))=>{
+                let (typ,body)=match parse_ctrl(&buf[..size]) {Ok(x)=>x,Err(_)=>continue};
+                match typ {
+                    MSG_HELLO if body.len()==32 => {
+                        let inonce=arr32(body)?;
+                        let token=cookie(&secret,&addr,&inonce,unix_seconds()/COOKIE_SLOT_SECS);
+                        let reply=cookie_packet(&token);
+                        debug_assert!(reply.len()<=size);
+                        let _=socket.send_to(&reply,addr);
+                    }
+                    MSG_HELLO_COOKIE if body.len()==64 => {
+                        let inonce=arr32(&body[..32])?;
+                        let token=&body[32..48];
+                        let given=&body[48..64];
+                        if !cookie_valid(&secret,&addr,&inonce,token) {continue;}
+                        let expected=hmac_sha256(&root,&with_label(b"rsl/hello-cookie-auth/v1",&[&inonce,token]));
+                        if !ct_eq(given,&expected[..16]) {continue;}
+                        if pending.len()>=MAX_PENDING && !pending.contains_key(&addr) {continue;}
+                        let current=read_ring(&key_file).ok().map(|k|k.current.generation).unwrap_or(0);
+                        let requested=unix_seconds()/rotate;
+                        let generation=requested.max(current.saturating_add(1));
+                        let rnonce=random32()?;
+                        pending.insert(addr,Pending{inonce,rnonce,generation,created:Instant::now()});
+                        let offer=offer_packet(&root,&inonce,&rnonce,generation);
+                        let _=socket.send_to(&offer,addr);
+                    }
+                    MSG_FINISH if body.len()==56 => {
+                        let state=match pending.get(&addr).cloned(){Some(x)=>x,None=>continue};
+                        if state.created.elapsed()>PENDING_TTL {pending.remove(&addr);continue;}
+                        if !ct_eq(&body[..32],&state.inonce) {continue;}
+                        let epoch=read_u64(&body[32..40])?;
+                        if epoch!=state.generation {continue;}
+                        let tag=transcript_mac(&root,b"rsl/finish/v1",&state.inonce,&state.rnonce,epoch);
+                        if !ct_eq(&body[40..56],&tag) {continue;}
+                        let secret=derive_session(&root,&state.inonce,&state.rnonce,epoch)?;
+                        publish_key(&key_file,KeyRecord{generation:epoch,key:secret,created:unix_seconds()})?;
+                        let ack=ack_packet(&root,&state.inonce,&state.rnonce,epoch);
+                        let _=socket.send_to(&ack,addr);
+                        last_seen.insert(addr,Instant::now());
+                        println!("[responder] installed generation={} peer={}",epoch,addr);
+                        // Retain pending briefly so lost ACK can be retransmitted.
+                    }
+                    MSG_PING => {
+                        if let Some(seq)=validate_ping(&root,MSG_PING,body) {
+                            last_seen.insert(addr,Instant::now());
+                            let _=socket.send_to(&ping_packet(&root,MSG_PONG,seq),addr);
+                        }
+                    }
+                    _=>{}
+                }
+            }
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock || e.kind()==io::ErrorKind::TimedOut =>{}
+            Err(e)=>return Err(e)
+        }
+        pending.retain(|_,p|p.created.elapsed()<PENDING_TTL);
+        last_seen.retain(|_,t|t.elapsed()<MAX_PEER_SILENCE*2);
+    }
+}
+fn await_message(socket:&UdpSocket,buf:&mut [u8],expected:u8,deadline:Instant)->io::Result<Vec<u8>> {
+    while Instant::now()<deadline {
+        match socket.recv_from(buf) {
+            Ok((n,_)) => {
+                if let Ok((typ,body))=parse_ctrl(&buf[..n]) {
+                    if typ==expected {return Ok(body.to_vec());}
+                }
+            }
+            Err(e) if e.kind()==io::ErrorKind::TimedOut || e.kind()==io::ErrorKind::WouldBlock =>{}
+            Err(e)=>return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut,"response timeout"))
+}
+fn initiator_handshake(socket:&UdpSocket,root:&[u8;32],key_file:&Path)->io::Result<u64> {
+    let nonce=random32()?;
+    let mut buf=[0u8;MAX_DATAGRAM];
+    let mut token=None;
+    for _ in 0..MAX_ATTEMPTS {
+        socket.send(&hello_packet(&nonce))?;
+        if let Ok(msg)=await_message(socket,&mut buf,MSG_COOKIE,Instant::now()+REKEY_RETRY) {
+            if msg.len()==16 {let mut c=[0;16];c.copy_from_slice(&msg);token=Some(c);break;}
+        }
+    }
+    let token=token.ok_or_else(||ioerr("cookie challenge timed out"))?;
+    let mut offer=None;
+    for _ in 0..MAX_ATTEMPTS {
+        socket.send(&hello_cookie_packet(root,&nonce,&token))?;
+        if let Ok(msg)=await_message(socket,&mut buf,MSG_OFFER,Instant::now()+REKEY_RETRY) {
+            if msg.len()!=56 {continue;}
+            let rnonce=arr32(&msg[..32])?;let generation=read_u64(&msg[32..40])?;
+            let tag=transcript_mac(root,b"rsl/offer/v1",&nonce,&rnonce,generation);
+            if ct_eq(&tag,&msg[40..56]) {offer=Some((rnonce,generation));break;}
+        }
+    }
+    let (rnonce,generation)=offer.ok_or_else(||ioerr("authenticated offer timed out"))?;
+    let mut acknowledged=false;
+    for _ in 0..MAX_ATTEMPTS {
+        socket.send(&finish_packet(root,&nonce,&rnonce,generation))?;
+        if let Ok(msg)=await_message(socket,&mut buf,MSG_ACK,Instant::now()+REKEY_RETRY) {
+            if msg.len()!=24 {continue;}
+            let got_generation=read_u64(&msg[..8])?;
+            let tag=transcript_mac(root,b"rsl/ack/v1",&nonce,&rnonce,generation);
+            if got_generation==generation && ct_eq(&msg[8..24],&tag) {acknowledged=true;break;}
+        }
+    }
+    if !acknowledged {return Err(ioerr("handshake ACK timed out"));}
+    let key=derive_session(root,&nonce,&rnonce,generation)?;
+    publish_key(key_file,KeyRecord{generation,key,created:unix_seconds()})?;
+    Ok(generation)
+}
+fn initiator(local:SocketAddr,remote:SocketAddr,root:[u8;32],key_file:PathBuf,rotate:u64)->io::Result<()> {
+    let socket=UdpSocket::bind(local)?;
+    socket.connect(remote)?;
+    socket.set_read_timeout(Some(Duration::from_millis(120)))?;
+    println!("[initiator] local={} remote={} rotate={}s",local,remote,rotate);
+    let mut last_rekey=Instant::now()-Duration::from_secs(rotate);
+    let mut last_pong=Instant::now();
+    let mut last_ping=Instant::now()-KEEPALIVE;
+    let mut ping_seq=0u64;
+    let mut buf=[0u8;MAX_DATAGRAM];
+    loop {
+        if last_rekey.elapsed()>=Duration::from_secs(rotate) {
+            match initiator_handshake(&socket,&root,&key_file) {
+                Ok(generation)=>{
+                    println!("[initiator] key generation={} ready in {}",generation,key_file.display());
+                    last_pong=Instant::now();
+                }
+                Err(e)=>eprintln!("[initiator] handshake retry needed: {e}"),
+            }
+            last_rekey=Instant::now();
+        }
+        if last_ping.elapsed()>=KEEPALIVE {
+            ping_seq=ping_seq.wrapping_add(1);
+            let _=socket.send(&ping_packet(&root,MSG_PING,ping_seq));
+            last_ping=Instant::now();
+        }
+        if let Ok((n,_))=socket.recv_from(&mut buf) {
+            if let Ok((typ,body))=parse_ctrl(&buf[..n]) {
+                if typ==MSG_PONG && validate_ping(&root,MSG_PONG,body).is_some() {
+                    last_pong=Instant::now();
+                }
+            }
+        }
+        if last_pong.elapsed()>MAX_PEER_SILENCE {
+            eprintln!("[initiator] peer liveness timeout; triggering rekey");
+            last_rekey=Instant::now()-Duration::from_secs(rotate);
+            last_pong=Instant::now();
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// UDP payload tunnel: NO TUN device, routing, or IP stack integration.
+// A locally bound UDP ingest port is an application endpoint. Received
+// packets are authenticated/decrypted then sent to another local UDP port.
+// -------------------------------------------------------------------------
+const DATA_HEADER_LEN:usize=4+1+8+12;
+fn seal_packet(key:&KeyRecord,plaintext:&[u8])->io::Result<Vec<u8>> {
+    if plaintext.len()>MAX_DATA_PLAINTEXT {return Err(ioerr("payload exceeds lab MTU"));}
+    let mut nonce=[0u8;12];random_fill(&mut nonce)?;
+    let mut header=Vec::with_capacity(DATA_HEADER_LEN);
+    header.extend_from_slice(&DATA_MAGIC);
+    header.push(VERSION);
+    put_u64(key.generation,&mut header);
+    header.extend_from_slice(&nonce);
+    let ciphertext=aead_encrypt(&key.key,&nonce,&header,plaintext)?;
+    header.extend_from_slice(&ciphertext);
+    Ok(header)
+}
+fn open_packet(ring:&KeyRing,packet:&[u8])->io::Result<(u64,Vec<u8>)> {
+    if packet.len()<DATA_HEADER_LEN+TAG_LEN || packet[..4]!=DATA_MAGIC || packet[4]!=VERSION {
+        return Err(ioerr("invalid tunnel packet"));
+    }
+    let generation=read_u64(&packet[5..13])?;
+    let chosen=if ring.current.generation==generation {Some(&ring.current)}
+    else {ring.previous.as_ref().filter(|k|k.generation==generation)};
+    let key=chosen.ok_or_else(||ioerr("unknown or expired key generation"))?;
+    let nonce:[u8;12]=packet[13..25].try_into().unwrap();
+    let result=aead_decrypt(&key.key,&nonce,&packet[..DATA_HEADER_LEN],&packet[DATA_HEADER_LEN..])?;
+    Ok((generation,result))
+}
+struct ReplayWindow {recent:VecDeque<[u8;20]>, max:usize}
+impl ReplayWindow {
+    fn new(max:usize)->Self{Self{recent:VecDeque::new(),max}}
+    fn is_replay_or_insert(&mut self,packet:&[u8])->bool {
+        if packet.len()<DATA_HEADER_LEN {return true;}
+        let mut ident=[0u8;20];
+        ident[..8].copy_from_slice(&packet[5..13]);
+        ident[8..].copy_from_slice(&packet[13..25]);
+        if self.recent.contains(&ident) {return true;}
+        self.recent.push_back(ident);
+        while self.recent.len()>self.max {self.recent.pop_front();}
+        false
+    }
+}
+fn tunnel_tx(listen:SocketAddr,send_to:SocketAddr,key_file:PathBuf)->io::Result<()> {
+    let input=UdpSocket::bind(listen)?;
+    let outbound=UdpSocket::bind(if send_to.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"})?;
+    println!("[tx] local ingress={} encrypted destination={}",listen,send_to);
+    let mut buf=[0u8;MAX_DATAGRAM];
+    loop {
+        let (n,origin)=input.recv_from(&mut buf)?;
+        let ring=match read_ring(&key_file){Ok(x)=>x,Err(e)=>{eprintln!("[tx] no key available: {e}");continue;}};
+        match seal_packet(&ring.current,&buf[..n]) {
+            Ok(packet)=>{outbound.send_to(&packet,send_to)?;println!("[tx] {} plain bytes => {} encrypted bytes from {}",n,packet.len(),origin);}
+            Err(e)=>eprintln!("[tx] dropped packet: {e}"),
+        }
+    }
+}
+fn tunnel_rx(listen:SocketAddr,local_sink:SocketAddr,key_file:PathBuf)->io::Result<()> {
+    let inbound=UdpSocket::bind(listen)?;
+    let output=UdpSocket::bind(if local_sink.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"})?;
+    let mut replay=ReplayWindow::new(4096);
+    let mut buf=[0u8;MAX_DATAGRAM];
+    println!("[rx] encrypted input={} decrypted local destination={}",listen,local_sink);
+    loop {
+        let (n,origin)=inbound.recv_from(&mut buf)?;
+        // Reject replay attempts before expending expensive AEAD processing.
+        // NOTE: this demo has a bounded replay cache, not a production protocol.
+        if replay.is_replay_or_insert(&buf[..n]) {eprintln!("[rx] replay/short packet dropped");continue;}
+        let ring=match read_ring(&key_file){Ok(x)=>x,Err(e)=>{eprintln!("[rx] no key available: {e}");continue;}};
+        match open_packet(&ring,&buf[..n]) {
+            Ok((generation,plaintext))=>{
+                output.send_to(&plaintext,local_sink)?;
+                println!("[rx] received {} bytes from {} -> {} plaintext bytes generation={}",n,origin,plaintext.len(),generation);
+            }
+            Err(e)=>eprintln!("[rx] rejected encrypted packet from {}: {e}",origin),
+        }
+    }
+}
+fn sink(listen:SocketAddr)->io::Result<()> {
+    let sock=UdpSocket::bind(listen)?;
+    println!("[sink] listening for decrypted test data on {}",listen);
+    let mut buf=[0u8;MAX_DATAGRAM];
+    loop {
+        let (n,from)=sock.recv_from(&mut buf)?;
+        println!("[sink] {} bytes from {}: {}",n,from,String::from_utf8_lossy(&buf[..n]));
+    }
+}
+fn send_text(destination:SocketAddr,message:&str)->io::Result<()> {
+    let sock=UdpSocket::bind(if destination.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"})?;
+    sock.send_to(message.as_bytes(),destination)?;
+    println!("[send] {} bytes to {}",message.len(),destination);Ok(())
+}
+
+// -------------------------------------------------------------------------
+// Repeatable offline demonstration. Tests do not create third-party traffic.
+// -------------------------------------------------------------------------
+fn demo()->io::Result<()> {
+    println!("=== Rosenpass-style std-only LAB — NOT POST-QUANTUM SECURE ===");
+    let root=[0x42u8;32];
+    let inonce=[0x21u8;32];let rnonce=[0x73u8;32];
+    let generation=7;
+    let psk=derive_session(&root,&inonce,&rnonce,generation)?;
+    let record=KeyRecord{generation,key:psk,created:unix_seconds()};
+    let ring=KeyRing{current:record.clone(),previous:None};
+    let plain=b"Hello from the userspace encrypted UDP tunnel!";
+    let sealed=seal_packet(&record,plain)?;
+    let (_,opened)=open_packet(&ring,&sealed)?;
+    println!("[demo] recovered plaintext: {}",String::from_utf8_lossy(&opened));
+    println!("[demo] plaintext={} bytes, protected UDP payload={} bytes, overhead={} bytes",
+             plain.len(),sealed.len(),sealed.len()-plain.len());
+    let mut tampered=sealed.clone();*tampered.last_mut().unwrap()^=0x01;
+    println!("[demo] changed authentication tag rejected: {}",open_packet(&ring,&tampered).is_err());
+    let mut replay=ReplayWindow::new(32);
+    println!("[demo] first packet accepted: {}",!replay.is_replay_or_insert(&sealed));
+    println!("[demo] replay rejected: {}",replay.is_replay_or_insert(&sealed));
+    println!("[demo] cryptographic control uses an existing shared root secret; it is NOT a PQ KEM");
+    Ok(())
+}
+fn bench()->io::Result<()> {
+    let root=[0x42u8;32];let inonce=[1u8;32];let rnonce=[2u8;32];
+    let key=derive_session(&root,&inonce,&rnonce,12)?;
+    let record=KeyRecord{generation:12,key,created:unix_seconds()};
+    let ring=KeyRing{current:record.clone(),previous:None};
+    println!("payload_bytes,ciphertext_bytes,overhead_bytes,roundtrip_microseconds");
+    for len in [0,16,64,128,256,512,1024,1150] {
+        let plain=vec![0x9au8;len];
+        let before=Instant::now();
+        let mut ciphertext=Vec::new();
+        for _ in 0..100 {
+            ciphertext=seal_packet(&record,&plain)?;
+            let (_,decrypted)=open_packet(&ring,&ciphertext)?;
+            if decrypted!=plain {return Err(ioerr("benchmark roundtrip mismatch"));}
+        }
+        let us=before.elapsed().as_micros()/100;
+        println!("{},{},{},{}",len,ciphertext.len(),ciphertext.len()-len,us);
+    }
+    Ok(())
+}
+fn usage() {
+    println!(r#"Rosenpass-style PQ-rekey research LAB (std-only; NOT PQ-secure)
+
+USAGE:
+  cargo run -- init <root-file>
+  cargo run -- responder <bind-control> <root-file> <psk-output> [rotate-seconds]
+  cargo run -- initiator <bind-control> <peer-control> <root-file> <psk-output> [rotate-seconds]
+  cargo run -- tx <local-plaintext-udp> <peer-encrypted-udp> <psk-file>
+  cargo run -- rx <local-encrypted-udp> <local-decrypted-sink-udp> <psk-file>
+  cargo run -- sink <local-udp>
+  cargo run -- send <local-udp> <message...>
+  cargo run -- demo
+  cargo run -- bench
+
+LOCAL LOOPBACK LAB (six terminal windows):
+  1. cargo run -- init root.key
+  2. cargo run -- responder 127.0.0.1:41000 root.key responder.psk 120
+  3. cargo run -- initiator 127.0.0.1:41001 127.0.0.1:41000 root.key initiator.psk 120
+  4. cargo run -- sink 127.0.0.1:44000
+  5. cargo run -- rx 127.0.0.1:43000 127.0.0.1:44000 responder.psk
+  6. cargo run -- tx 127.0.0.1:42000 127.0.0.1:43000 initiator.psk
+  7. cargo run -- send 127.0.0.1:42000 "hello test"
+
+The root key must be independently copied to both peers for separate hosts.
+The control-plane identity is the possession of this shared root, not static
+public-key authentication, and the session derivation offers NO PQ secrecy.
+Do not expose this laboratory daemon to untrusted networks.
+"#);
+}
+fn parse_addr(s:&str)->io::Result<SocketAddr> {
+    s.parse().map_err(|_|ioerr(format!("invalid socket address: {s}")))
+}
+fn get_arg<'a>(args:&'a [String],index:usize,label:&str)->io::Result<&'a str>{
+    args.get(index).map(|s|s.as_str()).ok_or_else(||ioerr(format!("missing {label}; run --help")))
+}
+fn rotate_arg(args:&[String],index:usize)->io::Result<u64> {
+    let seconds=match args.get(index){None=>DEFAULT_ROTATE,Some(s)=>s.parse().map_err(|_|ioerr("rotation interval must be integer seconds"))?};
+    if !(5..=86400).contains(&seconds){return Err(ioerr("rotation interval must be between 5 and 86400 seconds"));}
+    Ok(seconds)
+}
+fn run()->io::Result<()> {
+    let args:Vec<String>=env::args().collect();
+    let operation=args.get(1).map(|s|s.as_str()).unwrap_or("--help");
+    match operation {
+        "--help"|"-h"|"help"=>{usage();Ok(())}
+        "init"=>command_init(Path::new(get_arg(&args,2,"root file")?)),
+        "demo"=>demo(),
+        "bench"=>bench(),
+        "responder"=>{
+            let bind=parse_addr(get_arg(&args,2,"bind address")?)?;
+            let root=read_root(Path::new(get_arg(&args,3,"root file")?))?;
+            let key_file=PathBuf::from(get_arg(&args,4,"key file")?);
+            let seconds=rotate_arg(&args,5)?;
+            let salt=hmac_sha256(&root,b"rsl/responder-cookie-secret/v1");
+            responder(bind,root,salt,key_file,seconds)
+        }
+        "initiator"=>{
+            let local=parse_addr(get_arg(&args,2,"local control address")?)?;
+            let remote=parse_addr(get_arg(&args,3,"peer control address")?)?;
+            let root=read_root(Path::new(get_arg(&args,4,"root file")?))?;
+            let key_file=PathBuf::from(get_arg(&args,5,"key file")?);
+            initiator(local,remote,root,key_file,rotate_arg(&args,6)?)
+        }
+        "tx"=>tunnel_tx(parse_addr(get_arg(&args,2,"local ingress")?)?,
+                        parse_addr(get_arg(&args,3,"peer encrypted destination")?)?,
+                        PathBuf::from(get_arg(&args,4,"key file")?)),
+        "rx"=>tunnel_rx(parse_addr(get_arg(&args,2,"encrypted listen")?)?,
+                        parse_addr(get_arg(&args,3,"local sink")?)?,
+                        PathBuf::from(get_arg(&args,4,"key file")?)),
+        "sink"=>sink(parse_addr(get_arg(&args,2,"listen address")?)?),
+        "send"=>{
+            let addr=parse_addr(get_arg(&args,2,"destination address")?)?;
+            if args.len()<4 {return Err(ioerr("missing message"));}
+            send_text(addr,&args[3..].join(" "))
+        }
+        _=>{usage();Err(ioerr(format!("unknown operation: {operation}")))}
+    }
+}
+fn main() {
+    if let Err(e)=run(){eprintln!("Error: {e}");std::process::exit(1);}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn sha256_empty(){assert_eq!(hex_encode(&sha256(b"")),
+                                         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");}
+    #[test] fn sha256_abc(){assert_eq!(hex_encode(&sha256(b"abc")),
+                                       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");}
+    #[test] fn hmac_rfc4231(){assert_eq!(hex_encode(&hmac_sha256(&[0x0b;20],b"Hi There")),
+                                         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");}
+    #[test] fn chacha_rfc8439_block(){
+        let mut key=[0u8;32];for (i,v) in key.iter_mut().enumerate(){*v=i as u8;}
+        let nonce=[0,0,0,9,0,0,0,0x4a,0,0,0,0];
+        let output=chacha_block(&key,1,&nonce);
+        assert_eq!(hex_encode(&output),concat!(
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e",
+        "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"));
+    }
+    #[test] fn poly1305_rfc8439(){
+        let key=hex_decode(concat!("85d6be7857556d337f4452fe42d506a8",
+        "0103808afb0db2fd4abff6af4149f51b")).unwrap();
+        let key:[u8;32]=key.try_into().unwrap();
+        assert_eq!(hex_encode(&poly1305(b"Cryptographic Forum Research Group",&key)),
+                   "a8061dc1305136c6c22b8baf0c0127a9");
+    }
+    #[test] fn aead_roundtrip_and_bad_tag(){
+        let key=[0x44;32];let nonce=[0x55;12];let aad=b"external header";
+        let data=b"content cannot be altered";
+        let encrypted=aead_encrypt(&key,&nonce,aad,data).unwrap();
+        assert_eq!(aead_decrypt(&key,&nonce,aad,&encrypted).unwrap(),data);
+        let mut altered=encrypted.clone();altered[0]^=0x80;
+        assert!(aead_decrypt(&key,&nonce,aad,&altered).is_err());
+        assert!(aead_decrypt(&key,&nonce,b"wrong header",&encrypted).is_err());
+    }
+    #[test] fn ring_serialization(){
+        let ring=KeyRing{current:KeyRecord{generation:12,key:[0xaa;32],created:200},
+            previous:Some(KeyRecord{generation:11,key:[0xbb;32],created:100})};
+        let decoded=parse_ring(&serialize_ring(&ring)).unwrap();
+        assert_eq!(decoded.current.key,ring.current.key);
+        assert_eq!(decoded.previous.unwrap().generation,11);
+    }
+    #[test] fn cookie_authentication(){
+        let secret=[0x34;32];let nonce=[0x44;32];
+        let address:SocketAddr="127.0.0.1:31111".parse().unwrap();
+        let token=cookie(&secret,&address,&nonce,unix_seconds()/COOKIE_SLOT_SECS);
+        assert!(cookie_valid(&secret,&address,&nonce,&token));
+        let other:SocketAddr="127.0.0.1:31112".parse().unwrap();
+        assert!(!cookie_valid(&secret,&other,&nonce,&token));
+    }
+    #[test] fn key_agreement_placeholder(){
+        let root=[2;32];let a=[3;32];let b=[4;32];
+        let x=derive_session(&root,&a,&b,5).unwrap();
+        assert_eq!(x,derive_session(&root,&a,&b,5).unwrap());
+        assert_ne!(x,derive_session(&root,&a,&b,6).unwrap());
+    }
+    #[test] fn tunnel_and_replay(){
+        let rec=KeyRecord{generation:8,key:[8;32],created:unix_seconds()};
+        let ring=KeyRing{current:rec.clone(),previous:None};
+        let packet=seal_packet(&rec,b"tunnel").unwrap();
+        assert_eq!(open_packet(&ring,&packet).unwrap().1,b"tunnel");
+        let mut replay=ReplayWindow::new(10);
+        assert!(!replay.is_replay_or_insert(&packet));
+        assert!(replay.is_replay_or_insert(&packet));
+    }
+    #[test] fn reject_invalid_ctrl(){
+        assert!(parse_ctrl(b"hi").is_err());
+        assert_eq!(parse_ctrl(&ctrl(MSG_PING,b"test")).unwrap().0,MSG_PING);
+    }
+}
+
+
+
