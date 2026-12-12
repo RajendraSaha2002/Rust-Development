@@ -1,0 +1,148 @@
+//! Finite symbolic laboratory, not a cryptographic implementation.
+use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum Term {
+    Atom(&'static str), Pair(Box<Term>, Box<Term>),
+    Enc(Box<Term>, Box<Term>), Hash(Box<Term>),
+    Kem(Box<Term>, Box<Term>), Public(Box<Term>),
+    Sign(Box<Term>, Box<Term>),
+}
+fn a(s: &'static str) -> Term { Term::Atom(s) }
+fn pair(x: Term,y: Term)->Term { Term::Pair(Box::new(x),Box::new(y)) }
+fn hash(x: Term)->Term { Term::Hash(Box::new(x)) }
+fn pk(x: Term)->Term { Term::Public(Box::new(x)) }
+fn kem(x: Term,y: Term)->Term { Term::Kem(Box::new(x),Box::new(y)) }
+fn sign(x: Term,y: Term)->Term { Term::Sign(Box::new(x),Box::new(y)) }
+fn enc(x: Term,y: Term)->Term { Term::Enc(Box::new(x),Box::new(y)) }
+// Goal-directed constructor deduction avoids an infinite term universe.
+fn derives(k:&HashSet<Term>, t:&Term)->bool {
+    if k.contains(t) { return true; }
+    match t {
+        Term::Atom(_) => false,
+        Term::Hash(x)|Term::Public(x)=>derives(k,x),
+        Term::Pair(x,y)|Term::Enc(x,y)|Term::Kem(x,y)|Term::Sign(x,y)=>derives(k,x)&&derives(k,y),
+    }
+}
+fn closure(k:&mut HashSet<Term>) {
+    loop {
+        let mut add=Vec::new();
+        for t in k.iter() {
+            match t {
+                Term::Pair(x,y)=>{add.push((**x).clone());add.push((**y).clone());},
+                Term::Sign(x,_)=>add.push((**x).clone()),
+                Term::Enc(x,y) if derives(k,y)=>add.push((**x).clone()),
+                Term::Kem(x,y)=>{ if let Term::Public(sk)=&**y { if derives(k,sk) {add.push((**x).clone());} } },
+                _=>{}
+            }
+        }
+        let n=k.len();k.extend(add);if n==k.len(){break;}
+    }
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+enum Suite { Classical, Hybrid }
+fn suite(s:Suite)->Term {a(match s {Suite::Classical=>"C",Suite::Hybrid=>"H"})}
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+enum Phase { Start, Offered, Responded, Accepted, Finished, Rejected }
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+struct State { phase:Phase, offer:Suite, selected:Suite, forged:bool, compromised:bool, erased:bool, replay:bool }
+impl State { fn new()->Self {Self{phase:Phase::Start,offer:Suite::Hybrid,selected:Suite::Hybrid,forged:false,compromised:false,erased:false,replay:false}} }
+#[derive(Clone,Copy,Debug)]
+struct Model { bind_offer:bool, require_hybrid:bool, ephemeral:bool }
+fn transcript(s:State,m:Model)->Term {
+    let body=pair(a("session-1"),pair(a("Alice"),pair(a("Bob"),suite(s.selected))));
+    if m.bind_offer {pair(suite(s.offer),body)} else {body}
+}
+fn session_key(s:State)->Term {
+    let classical=a("classical-shared-secret");
+    if s.selected==Suite::Hybrid {hash(pair(classical,a("pq-shared-secret")))} else {hash(classical)}
+}
+fn knowledge(s:State,m:Model)->HashSet<Term> {
+    let mut k=HashSet::from([a("Alice"),a("Bob"),a("C"),a("H"),a("session-1"),pk(a("Bob-signing-key")),pk(a("classical-decapsulation-key")),pk(a("pq-decapsulation-key"))]);
+    if matches!(s.phase,Phase::Responded|Phase::Accepted|Phase::Finished|Phase::Rejected) {
+        k.insert(sign(transcript(s,m),a("Bob-signing-key")));
+        k.insert(kem(a("classical-shared-secret"),pk(a("classical-decapsulation-key"))));
+        if s.selected==Suite::Hybrid {k.insert(kem(a("pq-shared-secret"),pk(a("pq-decapsulation-key"))));}
+        k.insert(enc(a("application-data"),session_key(s)));
+    }
+    if s.compromised {k.insert(a("Bob-signing-key")); if !m.ephemeral {k.insert(a("classical-decapsulation-key"));k.insert(a("pq-decapsulation-key"));}}
+    closure(&mut k);k
+}
+fn next(s:State,m:Model)->Vec<(State,&'static str)> {
+    let mut out=Vec::new();
+    let mut push=|t:State,label|out.push((t,label));
+    match s.phase {
+        Phase::Start=>push(State{phase:Phase::Offered,..s},"Alice sends hybrid offer"),
+        Phase::Offered=>{
+            push(State{phase:Phase::Responded,selected:s.offer,..s},"Bob receives original offer and signs response");
+            push(State{phase:Phase::Responded,offer:Suite::Classical,selected:Suite::Classical,..s},"Attacker strips PQ offer; Bob signs classical response");
+        },
+        Phase::Responded=>{
+            let reject=(m.bind_offer&&s.offer!=Suite::Hybrid)||(m.require_hybrid&&s.selected!=Suite::Hybrid)||s.forged||s.replay;
+            push(State{phase:if reject {Phase::Rejected}else{Phase::Accepted},..s},if reject {"Alice rejects response"}else{"Alice verifies response and accepts key"});
+            if !s.forged {push(State{forged:true,..s},"Attacker alters signed response (invalid signature)");}
+            if !s.replay {push(State{replay:true,..s},"Attacker substitutes response from another session");}
+        },
+        Phase::Accepted=>push(State{phase:Phase::Finished,erased:m.ephemeral,..s},"Session closes; ephemeral secrets erased if enabled"),
+        Phase::Finished if !s.compromised=>push(State{compromised:true,..s},"Attacker obtains long-term keys after session"),
+        _=>{}
+    }
+    out
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum Property { Secrecy, Agreement, ForwardSecrecy, Downgrade }
+fn violation(s:State,m:Model,p:Property)->bool {
+    let accepted=matches!(s.phase,Phase::Accepted|Phase::Finished);
+    if !accepted{return false;}
+    match p {
+        Property::Secrecy=>!s.compromised&&derives(&knowledge(s,m),&session_key(s)),
+        Property::Agreement=>s.offer!=Suite::Hybrid||s.forged||s.replay,
+        Property::ForwardSecrecy=>s.phase==Phase::Finished&&s.compromised&&derives(&knowledge(s,m),&session_key(s)),
+        Property::Downgrade=>s.selected!=Suite::Hybrid,
+    }
+}
+#[derive(Debug)]
+struct Report { visited:usize, edges:usize, cutoff:bool, trace:Option<Vec<&'static str>> }
+fn explore(m:Model,p:Property,dfs:bool,depth:usize,limit:usize)->Report {
+    let mut q=VecDeque::from([(State::new(),Vec::new())]);
+    let mut seen=HashSet::new();let mut edges=0;let mut cutoff=false;
+    while let Some((s,path))=if dfs {q.pop_back()}else{q.pop_front()} {
+        // Include depth for sound bounded DFS deduplication.
+        if !seen.insert((s,path.len())) {continue;}
+        if violation(s,m,p) {return Report{visited:seen.len(),edges,cutoff,trace:Some(path)};}
+        let successors=next(s,m);
+        if path.len()>=depth {cutoff|=!successors.is_empty();continue;}
+        if seen.len()>=limit {cutoff=true;break;}
+        for (t,label) in successors {edges+=1;let mut trace=path.clone();trace.push(label);q.push_back((t,trace));}
+    }
+    Report{visited:seen.len(),edges,cutoff,trace:None}
+}
+fn run(name:&str,m:Model,dfs:bool,depth:usize,limit:usize){
+    println!("\n=== {name} ===");
+    for p in [Property::Secrecy,Property::Agreement,Property::ForwardSecrecy,Property::Downgrade] {
+        let start=Instant::now();let r=explore(m,p,dfs,depth,limit);
+        println!("{p:?}: {} | states={} edges={} time={:?}",if r.trace.is_some(){"COUNTEREXAMPLE"}else if r.cutoff{"INCONCLUSIVE: bound reached"}else{"NO COUNTEREXAMPLE IN FINITE MODEL"},r.visited,r.edges,start.elapsed());
+        if let Some(trace)=r.trace {for (i,t) in trace.iter().enumerate(){println!("  {}. {}",i+1,t);}}
+    }
+}
+fn main(){
+    let args:Vec<String>=std::env::args().collect();
+    if args.iter().any(|x|x=="--help") {println!("cargo run -- [bfs|dfs] [max-depth] [max-states]");return;}
+    let dfs=args.get(1).map(|x|x=="dfs").unwrap_or(false);
+    let depth=args.get(2).and_then(|x|x.parse().ok()).unwrap_or(16);
+    let limit=args.get(3).and_then(|x|x.parse().ok()).unwrap_or(10000);
+    run("Naive",Model{bind_offer:false,require_hybrid:false,ephemeral:false},dfs,depth,limit);
+    run("Transcript binding only",Model{bind_offer:true,require_hybrid:false,ephemeral:false},dfs,depth,limit);
+    run("Hardened",Model{bind_offer:true,require_hybrid:true,ephemeral:true},dfs,depth,limit);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn naive()->Model{Model{bind_offer:false,require_hybrid:false,ephemeral:false}}
+    fn fixed()->Model{Model{bind_offer:true,require_hybrid:true,ephemeral:true}}
+    #[test] fn downgrade_found(){assert!(explore(naive(),Property::Downgrade,false,16,1000).trace.is_some());}
+    #[test] fn fixed_properties(){for p in [Property::Secrecy,Property::Agreement,Property::ForwardSecrecy,Property::Downgrade]{let r=explore(fixed(),p,false,16,1000);assert!(r.trace.is_none()&&!r.cutoff);}}
+    #[test] fn static_compromise(){assert!(explore(naive(),Property::ForwardSecrecy,false,16,1000).trace.is_some());}
+    #[test] fn bounds(){assert!(explore(fixed(),Property::Downgrade,false,0,1000).cutoff);}
+    #[test] fn deduction(){let mut k=HashSet::from([enc(a("secret"),a("key"))]);closure(&mut k);assert!(!derives(&k,&a("secret")));k.insert(a("key"));closure(&mut k);assert!(derives(&k,&a("secret")));}
+}
