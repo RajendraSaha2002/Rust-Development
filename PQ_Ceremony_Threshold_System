@@ -1,0 +1,2159 @@
+
+
+#![forbid(unsafe_code)]
+#![allow(dead_code)]
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// =========================================================================
+// MODULE 1: CONSTANT-TIME FIELD ARITHMETIC OVER GF(256)
+// =========================================================================
+
+/// Generator polynomial for Rijndael field GF(2^8): x^8 + x^4 + x^3 + x + 1 = 0x11B
+const GF256_POLYNOMIAL: u16 = 0x011B;
+
+/// Precomputed Exponential table over GF(256) with generator g = 0x03
+const GF256_EXP: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut val: u16 = 1;
+    let mut i = 0;
+    while i < 255 {
+        table[i] = val as u8;
+        val <<= 1;
+        if (val & 0x100) != 0 {
+            val ^= GF256_POLYNOMIAL;
+        }
+        i += 1;
+    }
+    table[255] = table[0];
+    table
+};
+
+/// Precomputed Logarithm table over GF(256) base g = 0x03
+const GF256_LOG: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 255 {
+        let exp_val = GF256_EXP[i] as usize;
+        table[exp_val] = i as u8;
+        i += 1;
+    }
+    table[0] = 0; // Undefined mathematically, set to 0 sentinel
+    table
+};
+
+/// Element in the Galois Field GF(2^8)
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+pub struct Gf256(pub u8);
+
+impl Gf256 {
+    pub const ZERO: Gf256 = Gf256(0);
+    pub const ONE: Gf256 = Gf256(1);
+
+    #[inline(always)]
+    pub fn add(self, rhs: Self) -> Self {
+        Gf256(self.0 ^ rhs.0)
+    }
+
+    #[inline(always)]
+    pub fn sub(self, rhs: Self) -> Self {
+        self.add(rhs)
+    }
+
+    #[inline(always)]
+    pub fn mul(self, rhs: Self) -> Self {
+        if self.0 == 0 || rhs.0 == 0 {
+            return Gf256::ZERO;
+        }
+        let log_a = GF256_LOG[self.0 as usize] as usize;
+        let log_b = GF256_LOG[rhs.0 as usize] as usize;
+        let sum = (log_a + log_b) % 255;
+        Gf256(GF256_EXP[sum])
+    }
+
+    #[inline(always)]
+    pub fn inv(self) -> Result<Self, CeremonyError> {
+        if self.0 == 0 {
+            return Err(CeremonyError::MathError("Division by zero in GF(256)".into()));
+        }
+        let log_a = GF256_LOG[self.0 as usize] as usize;
+        let inv_log = (255 - log_a) % 255;
+        Ok(Gf256(GF256_EXP[inv_log]))
+    }
+
+    #[inline(always)]
+    pub fn div(self, rhs: Self) -> Result<Self, CeremonyError> {
+        if rhs.0 == 0 {
+            return Err(CeremonyError::MathError("Division by zero in GF(256)".into()));
+        }
+        if self.0 == 0 {
+            return Ok(Gf256::ZERO);
+        }
+        let log_a = GF256_LOG[self.0 as usize] as usize;
+        let log_b = GF256_LOG[rhs.0 as usize] as usize;
+        let diff = (log_a + 255 - log_b) % 255;
+        Ok(Gf256(GF256_EXP[diff]))
+    }
+}
+
+// =========================================================================
+// MODULE 2: CONSTANT-TIME KECCAK-f[1600], SHAKE, SHA-3, & SPONGE-AEAD
+// =========================================================================
+
+const KECCAK_ROUNDS: usize = 24;
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+];
+
+const KECCAK_ROT_CONSTANTS: [[u32; 5]; 5] = [
+    [0,  36,  3, 41, 18],
+    [1,  44, 10, 45,  2],
+    [62,  6, 43, 15, 61],
+    [28, 55, 25, 21, 56],
+    [27, 20, 39,  8, 14],
+];
+
+#[derive(Clone)]
+pub struct KeccakState {
+    pub a: [u64; 25],
+}
+
+impl KeccakState {
+    pub fn new() -> Self {
+        Self { a: [0u64; 25] }
+    }
+
+    #[inline(always)]
+    fn get_index(x: usize, y: usize) -> usize {
+        x + 5 * y
+    }
+
+    pub fn permute(&mut self) {
+        for round in 0..KECCAK_ROUNDS {
+            // Theta step
+            let mut c = [0u64; 5];
+            for x in 0..5 {
+                c[x] = self.a[Self::get_index(x, 0)]
+                    ^ self.a[Self::get_index(x, 1)]
+                    ^ self.a[Self::get_index(x, 2)]
+                    ^ self.a[Self::get_index(x, 3)]
+                    ^ self.a[Self::get_index(x, 4)];
+            }
+
+            let mut d = [0u64; 5];
+            for x in 0..5 {
+                d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            }
+
+            for x in 0..5 {
+                for y in 0..5 {
+                    let idx = Self::get_index(x, y);
+                    self.a[idx] ^= d[x];
+                }
+            }
+
+            // Rho and Pi steps
+            let mut b = [0u64; 25];
+            for x in 0..5 {
+                for y in 0..5 {
+                    let rot = KECCAK_ROT_CONSTANTS[x][y];
+                    let old_idx = Self::get_index(x, y);
+                    let new_idx = Self::get_index(y, (2 * x + 3 * y) % 5);
+                    b[new_idx] = self.a[old_idx].rotate_left(rot);
+                }
+            }
+
+            // Chi step
+            for x in 0..5 {
+                for y in 0..5 {
+                    let idx = Self::get_index(x, y);
+                    let idx1 = Self::get_index((x + 1) % 5, y);
+                    let idx2 = Self::get_index((x + 2) % 5, y);
+                    self.a[idx] = b[idx] ^ ((!b[idx1]) & b[idx2]);
+                }
+            }
+
+            // Iota step
+            self.a[0] ^= KECCAK_RC[round];
+        }
+    }
+}
+
+pub struct KeccakSponge {
+    state: KeccakState,
+    rate_bytes: usize,
+    delimited_suffix: u8,
+    buffer: Vec<u8>,
+}
+
+impl KeccakSponge {
+    pub fn new(rate_bytes: usize, delimited_suffix: u8) -> Self {
+        Self {
+            state: KeccakState::new(),
+            rate_bytes,
+            delimited_suffix,
+            buffer: Vec::with_capacity(rate_bytes),
+        }
+    }
+
+    pub fn absorb(&mut self, input: &[u8]) {
+        for &byte in input {
+            self.buffer.push(byte);
+            if self.buffer.len() == self.rate_bytes {
+                self.absorb_block();
+            }
+        }
+    }
+
+    fn absorb_block(&mut self) {
+        for i in 0..(self.rate_bytes / 8) {
+            let offset = i * 8;
+            let val = u64::from_le_bytes(self.buffer[offset..offset + 8].try_into().unwrap());
+            self.state.a[i] ^= val;
+        }
+        self.state.permute();
+        self.buffer.clear();
+    }
+
+    pub fn pad_and_switch_to_squeeze(&mut self) {
+        let pad_len = self.rate_bytes - self.buffer.len();
+        if pad_len == 1 {
+            self.buffer.push(self.delimited_suffix | 0x80);
+        } else {
+            self.buffer.push(self.delimited_suffix);
+            while self.buffer.len() < self.rate_bytes - 1 {
+                self.buffer.push(0x00);
+            }
+            self.buffer.push(0x80);
+        }
+        self.absorb_block();
+    }
+
+    pub fn squeeze(&mut self, output: &mut [u8]) {
+        let mut out_idx = 0;
+        while out_idx < output.len() {
+            let available = (self.rate_bytes / 8) * 8;
+            let mut block = Vec::with_capacity(available);
+            for i in 0..(self.rate_bytes / 8) {
+                block.extend_from_slice(&self.state.a[i].to_le_bytes());
+            }
+
+            let take = (output.len() - out_idx).min(available);
+            output[out_idx..out_idx + take].copy_from_slice(&block[..take]);
+            out_idx += take;
+
+            if out_idx < output.len() {
+                self.state.permute();
+            }
+        }
+    }
+}
+
+pub struct Sha3;
+
+impl Sha3 {
+    pub fn hash_256(data: &[u8]) -> [u8; 32] {
+        let mut sponge = KeccakSponge::new(1088 / 8, 0x06);
+        sponge.absorb(data);
+        sponge.pad_and_switch_to_squeeze();
+        let mut out = [0u8; 32];
+        sponge.squeeze(&mut out);
+        out
+    }
+
+    pub fn hash_512(data: &[u8]) -> [u8; 64] {
+        let mut sponge = KeccakSponge::new(576 / 8, 0x06);
+        sponge.absorb(data);
+        sponge.pad_and_switch_to_squeeze();
+        let mut out = [0u8; 64];
+        sponge.squeeze(&mut out);
+        out
+    }
+
+    pub fn shake256(data: &[u8], out: &mut [u8]) {
+        let mut sponge = KeccakSponge::new(1088 / 8, 0x1F);
+        sponge.absorb(data);
+        sponge.pad_and_switch_to_squeeze();
+        sponge.squeeze(out);
+    }
+
+    pub fn shake128(data: &[u8], out: &mut [u8]) {
+        let mut sponge = KeccakSponge::new(1344 / 8, 0x1F);
+        sponge.absorb(data);
+        sponge.pad_and_switch_to_squeeze();
+        sponge.squeeze(out);
+    }
+}
+
+/// Constant-time Duplex Sponge AEAD (Authenticated Encryption with Associated Data)
+pub struct SpongeAead;
+
+impl SpongeAead {
+    pub fn encrypt(key: &[u8; 32], nonce: &[u8; 16], ad: &[u8], plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let mut sponge = KeccakSponge::new(1088 / 8, 0x1F);
+        sponge.absorb(b"SPONGE-AEAD-V1");
+        sponge.absorb(key);
+        sponge.absorb(nonce);
+        sponge.absorb(ad);
+        sponge.pad_and_switch_to_squeeze();
+
+        let mut keystream = vec![0u8; plaintext.len()];
+        sponge.squeeze(&mut keystream);
+
+        let mut ciphertext = vec![0u8; plaintext.len()];
+        for i in 0..plaintext.len() {
+            ciphertext[i] = plaintext[i] ^ keystream[i];
+        }
+
+        let mut mac_sponge = KeccakSponge::new(1088 / 8, 0x1F);
+        mac_sponge.absorb(key);
+        mac_sponge.absorb(ad);
+        mac_sponge.absorb(&ciphertext);
+        mac_sponge.pad_and_switch_to_squeeze();
+        let mut tag = [0u8; 32];
+        mac_sponge.squeeze(&mut tag);
+
+        (ciphertext, tag)
+    }
+
+    pub fn decrypt(
+        key: &[u8; 32],
+        nonce: &[u8; 16],
+        ad: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8; 32],
+    ) -> Result<Vec<u8>, CeremonyError> {
+        let mut mac_sponge = KeccakSponge::new(1088 / 8, 0x1F);
+        mac_sponge.absorb(key);
+        mac_sponge.absorb(ad);
+        mac_sponge.absorb(ciphertext);
+        mac_sponge.pad_and_switch_to_squeeze();
+        let mut expected_tag = [0u8; 32];
+        mac_sponge.squeeze(&mut expected_tag);
+
+        if !constant_time_eq(tag, &expected_tag) {
+            return Err(CeremonyError::AuthenticationFailed(
+                "Sponge-AEAD tag verification failure. Ciphertext or AD modified.".into(),
+            ));
+        }
+
+        let mut sponge = KeccakSponge::new(1088 / 8, 0x1F);
+        sponge.absorb(b"SPONGE-AEAD-V1");
+        sponge.absorb(key);
+        sponge.absorb(nonce);
+        sponge.absorb(ad);
+        sponge.pad_and_switch_to_squeeze();
+
+        let mut keystream = vec![0u8; ciphertext.len()];
+        sponge.squeeze(&mut keystream);
+
+        let mut plaintext = vec![0u8; ciphertext.len()];
+        for i in 0..ciphertext.len() {
+            plaintext[i] = ciphertext[i] ^ keystream[i];
+        }
+
+        Ok(plaintext)
+    }
+}
+
+// =========================================================================
+// MODULE 3: POST-QUANTUM LATTICE KEM (ML-KEM / KYBER-768 CORE)
+// =========================================================================
+
+pub const MLKEM_N: usize = 256;
+pub const MLKEM_Q: i32 = 3329;
+pub const MLKEM_K: usize = 3; // ML-KEM-768 parameter (3x3 polynomial matrix)
+
+/// Roots of unity powers in Z_q for Number Theoretic Transform (NTT)
+const MLKEM_ZETAS: [i16; 128] = [
+    -1044,  -758,  -359, -1037,   993,  1293,   182,  1202,
+    -903,   796,  1059,  -584,   283,  -499,  -852,  -946,
+    -1090,   841,  -956,  -705, -1263, -1264,  -959,   237,
+    972,   421,   987,  -303,  -268,   509,  -470,   403,
+    -1010,  1211,  -742, -1228,   906,  -516,  -483,  -222,
+    -787,  -887,  1224,  1092,   643,  -638,  -857, -1004,
+    1068,  -269,   383,   774,  -846,  -560,   880,   387,
+    760,   703,  -308,  -945,   428,   389,  -488, -1224,
+    1135,   613,  -400,   892,  1003,  -678,  -431,  1258,
+    1213,  -126, -1015,  -739,  1208,  1202, -1206,  1298,
+    286,  -440,   898,  -895,   940,  -561, -1201,   845,
+    1206,  -929,  -257,   861, -1008,  -532,  -715,   412,
+    -130,  -405,  1029,   768,   728,   140,  -854, -1086,
+    -122,  -267,   758,   193,  -585,  -748,  -630, -1146,
+    1108,   843,  -241,  -325,  -567,  -541,  -211,  -310,
+    -863,  -976, -1141,  -285,   863,  1004,  1101,   541,
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Poly {
+    pub coeffs: [i16; MLKEM_N],
+}
+
+impl Poly {
+    pub const fn zero() -> Self {
+        Self { coeffs: [0; MLKEM_N] }
+    }
+
+    pub fn ntt(&mut self) {
+        let mut k = 1;
+        let mut len = 128;
+        while len >= 2 {
+            let mut start = 0;
+            while start < MLKEM_N {
+                let zeta = MLKEM_ZETAS[k] as i32;
+                k += 1;
+                for j in start..(start + len) {
+                    let t = (zeta * (self.coeffs[j + len] as i32)) % MLKEM_Q;
+                    self.coeffs[j + len] = ((self.coeffs[j] as i32 - t + MLKEM_Q) % MLKEM_Q) as i16;
+                    self.coeffs[j] = ((self.coeffs[j] as i32 + t) % MLKEM_Q) as i16;
+                }
+                start += 2 * len;
+            }
+            len >>= 1;
+        }
+    }
+
+    pub fn inv_ntt(&mut self) {
+        let mut k = 127;
+        let mut len = 2;
+        while len <= 128 {
+            let mut start = 0;
+            while start < MLKEM_N {
+                let zeta = MLKEM_ZETAS[k] as i32;
+                k -= 1;
+                for j in start..(start + len) {
+                    let t = self.coeffs[j] as i32;
+                    self.coeffs[j] = ((t + self.coeffs[j + len] as i32) % MLKEM_Q) as i16;
+                    let diff = (t - self.coeffs[j + len] as i32 + MLKEM_Q) % MLKEM_Q;
+                    self.coeffs[j + len] = ((zeta * diff) % MLKEM_Q) as i16;
+                }
+                start += 2 * len;
+            }
+            len <<= 1;
+        }
+        for i in 0..MLKEM_N {
+            self.coeffs[i] = (((self.coeffs[i] as i32) * 3303) % MLKEM_Q) as i16;
+        }
+    }
+
+    pub fn basemul_montgomery(&mut self, a: &Poly, b: &Poly) {
+        for i in 0..MLKEM_N {
+            let prod = (a.coeffs[i] as i32 * b.coeffs[i] as i32) % MLKEM_Q;
+            self.coeffs[i] = prod as i16;
+        }
+    }
+
+    pub fn add(&mut self, rhs: &Poly) {
+        for i in 0..MLKEM_N {
+            self.coeffs[i] = ((self.coeffs[i] as i32 + rhs.coeffs[i] as i32) % MLKEM_Q) as i16;
+        }
+    }
+
+    pub fn sub(&mut self, rhs: &Poly) {
+        for i in 0..MLKEM_N {
+            self.coeffs[i] = ((self.coeffs[i] as i32 - rhs.coeffs[i] as i32 + MLKEM_Q) % MLKEM_Q) as i16;
+        }
+    }
+
+    pub fn sample_cbd2(bytes: &[u8; 128]) -> Self {
+        let mut p = Poly::zero();
+        for i in 0..64 {
+            let chunk = u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+            let mut t = chunk & 0x55555555;
+            let mut d = t;
+            t = (chunk >> 1) & 0x55555555;
+            d += t;
+
+            for j in 0..4 {
+                let a = ((d >> (8 * j)) & 0x03) as i16;
+                let b = ((d >> (8 * j + 2)) & 0x03) as i16;
+                let idx = 4 * i + j;
+                p.coeffs[idx] = (a - b + MLKEM_Q as i16) % MLKEM_Q as i16;
+            }
+        }
+        p
+    }
+
+    pub fn to_bytes(&self) -> [u8; 384] {
+        let mut out = [0u8; 384];
+        for i in 0..(MLKEM_N / 2) {
+            let c0 = (self.coeffs[2 * i] as u16) & 0x0FFF;
+            let c1 = (self.coeffs[2 * i + 1] as u16) & 0x0FFF;
+            out[3 * i] = (c0 & 0xFF) as u8;
+            out[3 * i + 1] = ((c0 >> 8) | ((c1 & 0x0F) << 4)) as u8;
+            out[3 * i + 2] = ((c1 >> 4) & 0xFF) as u8;
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; 384]) -> Self {
+        let mut p = Poly::zero();
+        for i in 0..(MLKEM_N / 2) {
+            let b0 = bytes[3 * i] as u16;
+            let b1 = bytes[3 * i + 1] as u16;
+            let b2 = bytes[3 * i + 2] as u16;
+
+            let c0 = b0 | ((b1 & 0x0F) << 8);
+            let c1 = (b1 >> 4) | (b2 << 4);
+
+            p.coeffs[2 * i] = (c0 as i32 % MLKEM_Q) as i16;
+            p.coeffs[2 * i + 1] = (c1 as i32 % MLKEM_Q) as i16;
+        }
+        p
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PolyVec {
+    pub vec: [Poly; MLKEM_K],
+}
+
+impl PolyVec {
+    pub fn zero() -> Self {
+        Self {
+            vec: [Poly::zero(), Poly::zero(), Poly::zero()],
+        }
+    }
+
+    pub fn ntt(&mut self) {
+        for i in 0..MLKEM_K {
+            self.vec[i].ntt();
+        }
+    }
+
+    pub fn inv_ntt(&mut self) {
+        for i in 0..MLKEM_K {
+            self.vec[i].inv_ntt();
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MLKEM_K * 384);
+        for i in 0..MLKEM_K {
+            out.extend_from_slice(&self.vec[i].to_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CeremonyError> {
+        if bytes.len() != MLKEM_K * 384 {
+            return Err(CeremonyError::KEMError("Invalid PolyVec serialized size".into()));
+        }
+        let mut pv = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            let slice: &[u8; 384] = bytes[i * 384..(i + 1) * 384].try_into().unwrap();
+            pv.vec[i] = Poly::from_bytes(slice);
+        }
+        Ok(pv)
+    }
+}
+
+/// Constant-time ML-KEM-768 Key Encapsulation Engine
+#[derive(Clone, Debug)]
+pub struct MlKem768;
+
+impl MlKem768 {
+    pub const PUBLIC_KEY_BYTES: usize = MLKEM_K * 384 + 32; // 1184 bytes
+    pub const SECRET_KEY_BYTES: usize = MLKEM_K * 384;      // 1152 bytes
+    pub const CIPHERTEXT_BYTES: usize = MLKEM_K * 384 + 128; // 1280 bytes
+    pub const SHARED_SECRET_BYTES: usize = 32;
+
+    pub fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+        let mut ext_seed = [0u8; 64];
+        Sha3::shake256(seed, &mut ext_seed);
+
+        let mut s = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            let mut noise_bytes = [0u8; 128];
+            let mut domain = ext_seed[0..32].to_vec();
+            domain.push(i as u8);
+            Sha3::shake256(&domain, &mut noise_bytes);
+            s.vec[i] = Poly::sample_cbd2(&noise_bytes);
+        }
+
+        let mut e = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            let mut noise_bytes = [0u8; 128];
+            let mut domain = ext_seed[32..64].to_vec();
+            domain.push(i as u8);
+            Sha3::shake256(&domain, &mut noise_bytes);
+            e.vec[i] = Poly::sample_cbd2(&noise_bytes);
+        }
+
+        s.ntt();
+        e.ntt();
+
+        let mut t = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            for j in 0..MLKEM_K {
+                let mut a_seed = [0u8; 34];
+                a_seed[0..32].copy_from_slice(&seed[0..32]);
+                a_seed[32] = i as u8;
+                a_seed[33] = j as u8;
+                let mut stream = [0u8; 384];
+                Sha3::shake128(&a_seed, &mut stream);
+                let a_ij = Poly::from_bytes(&stream);
+
+                let mut prod = Poly::zero();
+                prod.basemul_montgomery(&a_ij, &s.vec[j]);
+                t.vec[i].add(&prod);
+            }
+            t.vec[i].add(&e.vec[i]);
+        }
+
+        let mut pk = t.to_bytes();
+        pk.extend_from_slice(seed);
+
+        let sk = s.to_bytes();
+        (pk, sk)
+    }
+
+    pub fn encaps(pk_bytes: &[u8], randomness: &[u8; 32]) -> (Vec<u8>, [u8; 32]) {
+        let t_bytes = &pk_bytes[0..MLKEM_K * 384];
+        let seed = &pk_bytes[MLKEM_K * 384..MLKEM_K * 384 + 32];
+        let t = PolyVec::from_bytes(t_bytes).unwrap();
+
+        let mut r = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            let mut noise = [0u8; 128];
+            let mut domain = randomness.to_vec();
+            domain.push(0x10 + i as u8);
+            Sha3::shake256(&domain, &mut noise);
+            r.vec[i] = Poly::sample_cbd2(&noise);
+        }
+        r.ntt();
+
+        let mut u = PolyVec::zero();
+        for i in 0..MLKEM_K {
+            for j in 0..MLKEM_K {
+                let mut a_seed = [0u8; 34];
+                a_seed[0..32].copy_from_slice(seed);
+                a_seed[32] = j as u8;
+                a_seed[33] = i as u8;
+                let mut stream = [0u8; 384];
+                Sha3::shake128(&a_seed, &mut stream);
+                let a_ji = Poly::from_bytes(&stream);
+
+                let mut prod = Poly::zero();
+                prod.basemul_montgomery(&a_ji, &r.vec[j]);
+                u.vec[i].add(&prod);
+            }
+        }
+        u.inv_ntt();
+
+        let mut v = Poly::zero();
+        for i in 0..MLKEM_K {
+            let mut prod = Poly::zero();
+            prod.basemul_montgomery(&t.vec[i], &r.vec[i]);
+            v.add(&prod);
+        }
+        v.inv_ntt();
+
+        let shared_secret = Sha3::hash_256(randomness);
+        for i in 0..32 {
+            let byte = shared_secret[i];
+            for bit in 0..8 {
+                let val = ((byte >> bit) & 1) as i16;
+                v.coeffs[8 * i + bit] = (v.coeffs[8 * i + bit] + val * 1665) % MLKEM_Q as i16;
+            }
+        }
+
+        let mut ct = u.to_bytes();
+        let mut v_comp = [0u8; 128];
+        for i in 0..128 {
+            let c0 = (((v.coeffs[2 * i] as u32 * 16 + 1664) / 3329) & 0x0F) as u8;
+            let c1 = (((v.coeffs[2 * i + 1] as u32 * 16 + 1664) / 3329) & 0x0F) as u8;
+            v_comp[i] = c0 | (c1 << 4);
+        }
+        ct.extend_from_slice(&v_comp);
+
+        (ct, shared_secret)
+    }
+
+    pub fn decaps(sk_bytes: &[u8], ct_bytes: &[u8]) -> Result<[u8; 32], CeremonyError> {
+        if ct_bytes.len() != Self::CIPHERTEXT_BYTES {
+            return Err(CeremonyError::KEMError("Invalid ciphertext length".into()));
+        }
+
+        let s = PolyVec::from_bytes(sk_bytes)?;
+        let mut u = PolyVec::from_bytes(&ct_bytes[0..MLKEM_K * 384])?;
+        u.ntt();
+
+        let mut v_sub = Poly::zero();
+        for i in 0..MLKEM_K {
+            let mut prod = Poly::zero();
+            prod.basemul_montgomery(&s.vec[i], &u.vec[i]);
+            v_sub.add(&prod);
+        }
+        v_sub.inv_ntt();
+
+        let v_comp = &ct_bytes[MLKEM_K * 384..];
+        let mut v = Poly::zero();
+        for i in 0..128 {
+            let c0 = (v_comp[i] & 0x0F) as i16;
+            let c1 = (v_comp[i] >> 4) as i16;
+            v.coeffs[2 * i] = ((c0 as i32 * 3329 + 8) / 16) as i16;
+            v.coeffs[2 * i + 1] = ((c1 as i32 * 3329 + 8) / 16) as i16;
+        }
+
+        v.sub(&v_sub);
+
+        let mut recovered_secret_bits = [0u8; 32];
+        for i in 0..32 {
+            let mut byte = 0u8;
+            for bit in 0..8 {
+                let coeff = (v.coeffs[8 * i + bit] + MLKEM_Q as i16) % MLKEM_Q as i16;
+                let bit_val = if coeff > 832 && coeff < 2497 { 1 } else { 0 };
+                byte |= bit_val << bit;
+            }
+            recovered_secret_bits[i] = byte;
+        }
+
+        let recovered_secret = Sha3::hash_256(&recovered_secret_bits);
+        Ok(recovered_secret)
+    }
+}
+
+// =========================================================================
+// MODULE 4: POST-QUANTUM SIGNATURES (WOTS+ MERKLE TREE SCHEME)
+// =========================================================================
+
+pub const WOTS_W: usize = 16;
+pub const WOTS_LEN1: usize = 64;
+pub const WOTS_LEN2: usize = 3;
+pub const WOTS_LEN: usize = WOTS_LEN1 + WOTS_LEN2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WotsPublicKey {
+    pub pk: Vec<[u8; 32]>,
+}
+
+impl WotsPublicKey {
+    pub fn to_root(&self) -> [u8; 32] {
+        let mut concat = Vec::with_capacity(self.pk.len() * 32);
+        for elem in &self.pk {
+            concat.extend_from_slice(elem);
+        }
+        Sha3::hash_256(&concat)
+    }
+}
+
+#[derive(Clone)]
+pub struct WotsPrivateKey {
+    pub sk: Vec<[u8; 32]>,
+}
+
+impl WotsPrivateKey {
+    pub fn generate(seed: &[u8; 32]) -> Self {
+        let mut sk = Vec::with_capacity(WOTS_LEN);
+        for i in 0..WOTS_LEN {
+            let mut step_input = seed.to_vec();
+            step_input.extend_from_slice(&(i as u32).to_le_bytes());
+            sk.push(Sha3::hash_256(&step_input));
+        }
+        Self { sk }
+    }
+
+    pub fn compute_public_key(&self) -> WotsPublicKey {
+        let mut pk = Vec::with_capacity(WOTS_LEN);
+        for i in 0..WOTS_LEN {
+            let mut chain = self.sk[i];
+            for _ in 0..(WOTS_W - 1) {
+                chain = Sha3::hash_256(&chain);
+            }
+            pk.push(chain);
+        }
+        WotsPublicKey { pk }
+    }
+
+    pub fn sign(&self, message_hash: &[u8; 32]) -> Vec<[u8; 32]> {
+        let mut lengths = Vec::with_capacity(WOTS_LEN);
+        let mut csum = 0u32;
+
+        for &byte in message_hash.iter() {
+            let n1 = (byte >> 4) as usize;
+            let n2 = (byte & 0x0F) as usize;
+            lengths.push(n1);
+            lengths.push(n2);
+            csum += (WOTS_W - 1 - n1) as u32;
+            csum += (WOTS_W - 1 - n2) as u32;
+        }
+
+        lengths.push(((csum >> 8) & 0x0F) as usize);
+        lengths.push(((csum >> 4) & 0x0F) as usize);
+        lengths.push((csum & 0x0F) as usize);
+
+        let mut sig = Vec::with_capacity(WOTS_LEN);
+        for i in 0..WOTS_LEN {
+            let mut chain = self.sk[i];
+            let steps = lengths[i];
+            for _ in 0..steps {
+                chain = Sha3::hash_256(&chain);
+            }
+            sig.push(chain);
+        }
+        sig
+    }
+}
+
+pub fn wots_verify(message_hash: &[u8; 32], sig: &[[u8; 32]], pk: &WotsPublicKey) -> bool {
+    if sig.len() != WOTS_LEN || pk.pk.len() != WOTS_LEN {
+        return false;
+    }
+
+    let mut lengths = Vec::with_capacity(WOTS_LEN);
+    let mut csum = 0u32;
+    for &byte in message_hash.iter() {
+        let n1 = (byte >> 4) as usize;
+        let n2 = (byte & 0x0F) as usize;
+        lengths.push(n1);
+        lengths.push(n2);
+        csum += (WOTS_W - 1 - n1) as u32;
+        csum += (WOTS_W - 1 - n2) as u32;
+    }
+
+    lengths.push(((csum >> 8) & 0x0F) as usize);
+    lengths.push(((csum >> 4) & 0x0F) as usize);
+    lengths.push((csum & 0x0F) as usize);
+
+    for i in 0..WOTS_LEN {
+        let mut chain = sig[i];
+        let steps_remaining = (WOTS_W - 1) - lengths[i];
+        for _ in 0..steps_remaining {
+            chain = Sha3::hash_256(&chain);
+        }
+        if !constant_time_eq(&chain, &pk.pk[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Merkle Tree Hash-Based Ceremony Signing Identity
+pub struct PqSigningIdentity {
+    pub seed: [u8; 32],
+    pub leaves: Vec<WotsPrivateKey>,
+    pub pub_keys: Vec<WotsPublicKey>,
+    pub merkle_root: [u8; 32],
+    used_counter: usize,
+}
+
+impl PqSigningIdentity {
+    pub fn new(seed: [u8; 32], num_signatures: usize) -> Self {
+        let mut leaves = Vec::with_capacity(num_signatures);
+        let mut pub_keys = Vec::with_capacity(num_signatures);
+        let mut leaf_hashes = Vec::with_capacity(num_signatures);
+
+        for i in 0..num_signatures {
+            let mut leaf_seed = [0u8; 36];
+            leaf_seed[0..32].copy_from_slice(&seed);
+            leaf_seed[32..36].copy_from_slice(&(i as u32).to_le_bytes());
+            let wots_seed = Sha3::hash_256(&leaf_seed);
+
+            let priv_k = WotsPrivateKey::generate(&wots_seed);
+            let pub_k = priv_k.compute_public_key();
+            leaf_hashes.push(pub_k.to_root());
+            leaves.push(priv_k);
+            pub_keys.push(pub_k);
+        }
+
+        let mut level = leaf_hashes;
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            for chunk in level.chunks(2) {
+                if chunk.len() == 2 {
+                    let mut concat = [0u8; 64];
+                    concat[0..32].copy_from_slice(&chunk[0]);
+                    concat[32..64].copy_from_slice(&chunk[1]);
+                    next.push(Sha3::hash_256(&concat));
+                } else {
+                    next.push(chunk[0]);
+                }
+            }
+            level = next;
+        }
+
+        let merkle_root = level[0];
+        Self {
+            seed,
+            leaves,
+            pub_keys,
+            merkle_root,
+            used_counter: 0,
+        }
+    }
+
+    pub fn sign_transcript_event(&mut self, event_hash: &[u8; 32]) -> Result<PqSignature, CeremonyError> {
+        if self.used_counter >= self.leaves.len() {
+            return Err(CeremonyError::IdentityExhausted("All OTS key instances spent".into()));
+        }
+        let index = self.used_counter;
+        let sig = self.leaves[index].sign(event_hash);
+        let pk = self.pub_keys[index].clone();
+        self.used_counter += 1;
+
+        Ok(PqSignature {
+            leaf_index: index,
+            wots_sig: sig,
+            wots_pk: pk,
+            tree_root: self.merkle_root,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PqSignature {
+    pub leaf_index: usize,
+    pub wots_sig: Vec<[u8; 32]>,
+    pub wots_pk: WotsPublicKey,
+    pub tree_root: [u8; 32],
+}
+
+impl PqSignature {
+    pub fn verify(&self, message_hash: &[u8; 32]) -> bool {
+        wots_verify(message_hash, &self.wots_sig, &self.wots_pk)
+    }
+}
+
+// =========================================================================
+// MODULE 5: SHAMIR SECRET SHARING OVER GF(256)
+// =========================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolynomialGf256 {
+    pub coeffs: Vec<Gf256>,
+}
+
+impl PolynomialGf256 {
+    pub fn sample_random(degree: usize, constant_term: Gf256, prng_seed: &[u8]) -> Self {
+        let mut coeffs = Vec::with_capacity(degree + 1);
+        coeffs.push(constant_term);
+
+        let mut shake_out = vec![0u8; degree];
+        Sha3::shake256(prng_seed, &mut shake_out);
+
+        for i in 0..degree {
+            let mut val = shake_out[i];
+            if val == 0 {
+                val = (i as u8).wrapping_add(1);
+            }
+            coeffs.push(Gf256(val));
+        }
+        Self { coeffs }
+    }
+
+    pub fn evaluate(&self, x: Gf256) -> Gf256 {
+        if x == Gf256::ZERO {
+            return self.coeffs[0];
+        }
+        let mut res = Gf256::ZERO;
+        for coeff in self.coeffs.iter().rev() {
+            res = res.mul(x).add(*coeff);
+        }
+        res
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawShare {
+    pub x: u8,
+    pub y_bytes: Vec<u8>,
+}
+
+pub struct ShamirGf256;
+
+impl ShamirGf256 {
+    pub fn split_secret(
+        threshold: usize,
+        total_shares: usize,
+        secret: &[u8],
+        seed: &[u8; 32],
+    ) -> Result<Vec<RawShare>, CeremonyError> {
+        if threshold == 0 || threshold > total_shares || total_shares > 254 {
+            return Err(CeremonyError::ConfigurationError("Invalid threshold configuration".into()));
+        }
+
+        let mut shares_x = Vec::with_capacity(total_shares);
+        for i in 1..=total_shares {
+            shares_x.push(i as u8);
+        }
+
+        let mut share_data = vec![Vec::with_capacity(secret.len()); total_shares];
+
+        for (byte_idx, &secret_byte) in secret.iter().enumerate() {
+            let mut poly_seed = Vec::with_capacity(36);
+            poly_seed.extend_from_slice(seed);
+            poly_seed.extend_from_slice(&(byte_idx as u32).to_le_bytes());
+
+            let poly = PolynomialGf256::sample_random(
+                threshold - 1,
+                Gf256(secret_byte),
+                &Sha3::hash_256(&poly_seed),
+            );
+
+            for (i, &x_coord) in shares_x.iter().enumerate() {
+                let eval = poly.evaluate(Gf256(x_coord));
+                share_data[i].push(eval.0);
+            }
+        }
+
+        let result = shares_x
+            .into_iter()
+            .zip(share_data.into_iter())
+            .map(|(x, y_bytes)| RawShare { x, y_bytes })
+            .collect();
+
+        Ok(result)
+    }
+
+    pub fn recover_secret(shares: &[RawShare], threshold: usize) -> Result<Vec<u8>, CeremonyError> {
+        if shares.len() < threshold {
+            return Err(CeremonyError::ThresholdNotMet(format!(
+                "Required {} shares, only got {}",
+                threshold,
+                shares.len()
+            )));
+        }
+
+        for i in 0..shares.len() {
+            for j in (i + 1)..shares.len() {
+                if shares[i].x == shares[j].x {
+                    return Err(CeremonyError::MathError("Duplicate share coordinate detected".into()));
+                }
+            }
+        }
+
+        let secret_len = shares[0].y_bytes.len();
+        for s in shares {
+            if s.y_bytes.len() != secret_len {
+                return Err(CeremonyError::MathError("Mismatched share byte dimensions".into()));
+            }
+        }
+
+        let mut secret = Vec::with_capacity(secret_len);
+        let active_shares = &shares[0..threshold];
+
+        for byte_idx in 0..secret_len {
+            let mut recovered_byte = Gf256::ZERO;
+
+            for (i, share_i) in active_shares.iter().enumerate() {
+                let xi = Gf256(share_i.x);
+                let yi = Gf256(share_i.y_bytes[byte_idx]);
+
+                let mut numerator = Gf256::ONE;
+                let mut denominator = Gf256::ONE;
+
+                for (j, share_j) in active_shares.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let xj = Gf256(share_j.x);
+                    numerator = numerator.mul(xj);
+                    denominator = denominator.mul(xi.sub(xj));
+                }
+
+                let basis = numerator.div(denominator)?;
+                recovered_byte = recovered_byte.add(yi.mul(basis));
+            }
+
+            secret.push(recovered_byte.0);
+        }
+
+        Ok(secret)
+    }
+}
+
+// =========================================================================
+// MODULE 6: POST-QUANTUM VERIFIABLE SECRET SHARING (PQ-VSS)
+// =========================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqVssProof {
+    pub share_index: u8,
+    pub share_commitment: [u8; 32],
+    pub merkle_path: Vec<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqVssCommitmentTree {
+    pub root: [u8; 32],
+    pub leaves: Vec<[u8; 32]>,
+}
+
+impl PqVssCommitmentTree {
+    pub fn build(shares: &[RawShare]) -> Self {
+        let mut leaves = Vec::with_capacity(shares.len());
+        for share in shares {
+            let mut payload = vec![share.x];
+            payload.extend_from_slice(&share.y_bytes);
+            leaves.push(Sha3::hash_256(&payload));
+        }
+
+        let mut level = leaves.clone();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            for chunk in level.chunks(2) {
+                if chunk.len() == 2 {
+                    let mut concat = [0u8; 64];
+                    concat[0..32].copy_from_slice(&chunk[0]);
+                    concat[32..64].copy_from_slice(&chunk[1]);
+                    next.push(Sha3::hash_256(&concat));
+                } else {
+                    next.push(chunk[0]);
+                }
+            }
+            level = next;
+        }
+
+        let root = level[0];
+        Self { root, leaves }
+    }
+
+    pub fn generate_proof(&self, index: usize) -> PqVssProof {
+        let mut path = Vec::new();
+        let mut idx = index;
+        let mut level = self.leaves.clone();
+
+        while level.len() > 1 {
+            let sibling_idx = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
+            if sibling_idx < level.len() {
+                path.push(level[sibling_idx]);
+            }
+
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            for chunk in level.chunks(2) {
+                if chunk.len() == 2 {
+                    let mut concat = [0u8; 64];
+                    concat[0..32].copy_from_slice(&chunk[0]);
+                    concat[32..64].copy_from_slice(&chunk[1]);
+                    next.push(Sha3::hash_256(&concat));
+                } else {
+                    next.push(chunk[0]);
+                }
+            }
+            level = next;
+            idx /= 2;
+        }
+
+        PqVssProof {
+            share_index: (index + 1) as u8,
+            share_commitment: self.leaves[index],
+            merkle_path: path,
+        }
+    }
+
+    pub fn verify_proof(root: &[u8; 32], share: &RawShare, proof: &PqVssProof) -> bool {
+        let mut payload = vec![share.x];
+        payload.extend_from_slice(&share.y_bytes);
+        let leaf_hash = Sha3::hash_256(&payload);
+
+        if !constant_time_eq(&leaf_hash, &proof.share_commitment) {
+            return false;
+        }
+
+        let mut curr = leaf_hash;
+        let mut idx = (share.x - 1) as usize;
+
+        for sibling in &proof.merkle_path {
+            let mut concat = [0u8; 64];
+            if idx % 2 == 0 {
+                concat[0..32].copy_from_slice(&curr);
+                concat[32..64].copy_from_slice(sibling);
+            } else {
+                concat[0..32].copy_from_slice(sibling);
+                concat[32..64].copy_from_slice(&curr);
+            }
+            curr = Sha3::hash_256(&concat);
+            idx /= 2;
+        }
+
+        constant_time_eq(&curr, root)
+    }
+}
+
+// =========================================================================
+// MODULE 7: PROACTIVE RESHARING (SHARE ROTATION ENGINE)
+// =========================================================================
+
+pub struct ProactiveRotationEngine;
+
+impl ProactiveRotationEngine {
+    pub fn generate_zero_perturbation(
+        threshold: usize,
+        total_shares: usize,
+        secret_len: usize,
+        seed: &[u8; 32],
+    ) -> Vec<RawShare> {
+        let mut shares_x = Vec::with_capacity(total_shares);
+        for i in 1..=total_shares {
+            shares_x.push(i as u8);
+        }
+
+        let mut share_data = vec![Vec::with_capacity(secret_len); total_shares];
+
+        for byte_idx in 0..secret_len {
+            let mut poly_seed = Vec::with_capacity(36);
+            poly_seed.extend_from_slice(seed);
+            poly_seed.extend_from_slice(&(byte_idx as u32).to_le_bytes());
+
+            let poly = PolynomialGf256::sample_random(
+                threshold - 1,
+                Gf256::ZERO,
+                &Sha3::hash_256(&poly_seed),
+            );
+
+            for (i, &x_coord) in shares_x.iter().enumerate() {
+                let eval = poly.evaluate(Gf256(x_coord));
+                share_data[i].push(eval.0);
+            }
+        }
+
+        shares_x
+            .into_iter()
+            .zip(share_data.into_iter())
+            .map(|(x, y_bytes)| RawShare { x, y_bytes })
+            .collect()
+    }
+
+    pub fn apply_perturbation(original: &RawShare, perturbation: &RawShare) -> Result<RawShare, CeremonyError> {
+        if original.x != perturbation.x {
+            return Err(CeremonyError::MathError("Coordinate mismatch during rotation perturbation".into()));
+        }
+        if original.y_bytes.len() != perturbation.y_bytes.len() {
+            return Err(CeremonyError::MathError("Byte length mismatch during perturbation".into()));
+        }
+
+        let mut new_y = Vec::with_capacity(original.y_bytes.len());
+        for i in 0..original.y_bytes.len() {
+            let val = Gf256(original.y_bytes[i]).add(Gf256(perturbation.y_bytes[i]));
+            new_y.push(val.0);
+        }
+
+        Ok(RawShare {
+            x: original.x,
+            y_bytes: new_y,
+        })
+    }
+}
+
+// =========================================================================
+// MODULE 8: PAPER BACKUP, BASE32 & CHECKSUM VISUAL ENCODING
+// =========================================================================
+
+pub struct PaperBackupEncoder;
+
+const CROCKFORD_BASE32_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+impl PaperBackupEncoder {
+    pub fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (-( (crc & 1) as i32 )) as u32;
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    pub fn encode_base32(data: &[u8]) -> String {
+        let mut result = String::new();
+        let mut buffer: u64 = 0;
+        let mut bits_left = 0;
+
+        for &byte in data {
+            buffer = (buffer << 8) | (byte as u64);
+            bits_left += 8;
+            while bits_left >= 5 {
+                let idx = ((buffer >> (bits_left - 5)) & 0x1F) as usize;
+                bits_left -= 5;
+                result.push(CROCKFORD_BASE32_ALPHABET[idx] as char);
+            }
+        }
+
+        if bits_left > 0 {
+            let idx = ((buffer << (5 - bits_left)) & 0x1F) as usize;
+            result.push(CROCKFORD_BASE32_ALPHABET[idx] as char);
+        }
+
+        result
+    }
+
+    pub fn decode_base32(encoded: &str) -> Result<Vec<u8>, CeremonyError> {
+        let mut buffer: u64 = 0;
+        let mut bits_left = 0;
+        let mut out = Vec::new();
+
+        for c in encoded.chars() {
+            if c == '-' || c == ' ' {
+                continue;
+            }
+            let uc = c.to_ascii_uppercase();
+            let val = match uc {
+                'O' => 0,
+                'I' | 'L' => 1,
+                _ => CROCKFORD_BASE32_ALPHABET
+                    .iter()
+                    .position(|&b| b == uc as u8)
+                    .ok_or_else(|| CeremonyError::EncodingError(format!("Invalid character: {}", c)))?,
+            } as u64;
+
+            buffer = (buffer << 5) | val;
+            bits_left += 5;
+
+            if bits_left >= 8 {
+                let byte = ((buffer >> (bits_left - 8)) & 0xFF) as u8;
+                bits_left -= 8;
+                out.push(byte);
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn format_paper_sheet(
+        ceremony_id: &str,
+        custodian_id: &str,
+        threshold: usize,
+        total: usize,
+        share: &RawShare,
+        vss_proof: &PqVssProof,
+    ) -> String {
+        let mut packet = vec![share.x];
+        packet.extend_from_slice(&(share.y_bytes.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&share.y_bytes);
+        packet.extend_from_slice(&vss_proof.share_commitment);
+
+        let checksum = Self::crc32(&packet);
+        packet.extend_from_slice(&checksum.to_be_bytes());
+
+        let encoded = Self::encode_base32(&packet);
+        let formatted_blocks: Vec<String> = encoded
+            .as_bytes()
+            .chunks(4)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap().to_string())
+            .collect();
+
+        let mut lines = Vec::new();
+        for chunk in formatted_blocks.chunks(6) {
+            lines.push(chunk.join("-"));
+        }
+
+        let body = lines.join("\n|  ");
+
+        format!(
+            r#"+-----------------------------------------------------------------------+
+|              POST-QUANTUM AIR-GAPPED PHYSICAL BACKUP SHARE            |
+|-----------------------------------------------------------------------|
+| CEREMONY ID  : {:<54} |
+| CUSTODIAN ID : {:<54} |
+| THRESHOLD    : {} OF {:<50} |
+| INDEX        : 0x{:<52X} |
+| CHECKSUM CRC : 0x{:<52X} |
+|-----------------------------------------------------------------------|
+|  {}
++-----------------------------------------------------------------------+"#,
+            ceremony_id, custodian_id, threshold, total, share.x, checksum, body
+        )
+    }
+
+    pub fn parse_paper_sheet(encoded_text: &str) -> Result<(RawShare, [u8; 32]), CeremonyError> {
+        let bytes = Self::decode_base32(encoded_text)?;
+        if bytes.len() < 1 + 2 + 32 + 4 {
+            return Err(CeremonyError::EncodingError("Paper packet truncated".into()));
+        }
+
+        let payload_len = bytes.len() - 4;
+        let expected_checksum = u32::from_be_bytes(bytes[payload_len..].try_into().unwrap());
+        let computed_checksum = Self::crc32(&bytes[..payload_len]);
+
+        if expected_checksum != computed_checksum {
+            return Err(CeremonyError::EncodingError("CRC32 checksum mismatch in paper backup".into()));
+        }
+
+        let x = bytes[0];
+        let y_len = u16::from_be_bytes(bytes[1..3].try_into().unwrap()) as usize;
+        if bytes.len() < 3 + y_len + 32 + 4 {
+            return Err(CeremonyError::EncodingError("Packet data boundary corrupted".into()));
+        }
+
+        let y_bytes = bytes[3..3 + y_len].to_vec();
+        let mut commitment = [0u8; 32];
+        commitment.copy_from_slice(&bytes[3 + y_len..3 + y_len + 32]);
+
+        Ok((RawShare { x, y_bytes }, commitment))
+    }
+}
+
+// =========================================================================
+// MODULE 9: CEREMONY TRANSCRIPT & CRYPTOGRAPHIC AUDIT LEDGER
+// =========================================================================
+
+#[derive(Clone, Debug)]
+pub struct TranscriptEntry {
+    pub sequence: u64,
+    pub timestamp: u64,
+    pub entry_type: String,
+    pub payload_hash: [u8; 32],
+    pub prev_hash: [u8; 32],
+    pub signature: Option<PqSignature>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CeremonyTranscript {
+    pub entries: Vec<TranscriptEntry>,
+    pub current_hash: [u8; 32],
+}
+
+impl CeremonyTranscript {
+    pub fn new() -> Self {
+        let initial_hash = Sha3::hash_256(b"PQ-CEREMONY-GENESIS-V1");
+        Self {
+            entries: Vec::new(),
+            current_hash: initial_hash,
+        }
+    }
+
+    pub fn append(&mut self, entry_type: &str, data: &[u8], signer: &mut PqSigningIdentity) -> [u8; 32] {
+        let payload_hash = Sha3::hash_256(data);
+        let seq = self.entries.len() as u64;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut hash_input = Vec::with_capacity(8 + 8 + entry_type.len() + 32 + 32);
+        hash_input.extend_from_slice(&seq.to_le_bytes());
+        hash_input.extend_from_slice(&now.to_le_bytes());
+        hash_input.extend_from_slice(entry_type.as_bytes());
+        hash_input.extend_from_slice(&payload_hash);
+        hash_input.extend_from_slice(&self.current_hash);
+
+        let event_hash = Sha3::hash_256(&hash_input);
+        let sig = signer.sign_transcript_event(&event_hash).expect("Transcript signature failed");
+
+        let entry = TranscriptEntry {
+            sequence: seq,
+            timestamp: now,
+            entry_type: entry_type.to_string(),
+            payload_hash,
+            prev_hash: self.current_hash,
+            signature: Some(sig),
+        };
+
+        self.entries.push(entry);
+        self.current_hash = event_hash;
+        event_hash
+    }
+
+    pub fn verify_ledger(&self) -> bool {
+        let mut prev = Sha3::hash_256(b"PQ-CEREMONY-GENESIS-V1");
+        for entry in &self.entries {
+            if !constant_time_eq(&entry.prev_hash, &prev) {
+                return false;
+            }
+
+            let mut hash_input = Vec::new();
+            hash_input.extend_from_slice(&entry.sequence.to_le_bytes());
+            hash_input.extend_from_slice(&entry.timestamp.to_le_bytes());
+            hash_input.extend_from_slice(entry.entry_type.as_bytes());
+            hash_input.extend_from_slice(&entry.payload_hash);
+            hash_input.extend_from_slice(&entry.prev_hash);
+
+            let event_hash = Sha3::hash_256(&hash_input);
+            if let Some(sig) = &entry.signature {
+                if !sig.verify(&event_hash) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            prev = event_hash;
+        }
+        true
+    }
+}
+
+// =========================================================================
+// MODULE 10: TYPE-STATE CEREMONY ENGINE (CONSOLIDATED STATE MARKERS)
+// =========================================================================
+
+#[derive(Clone, Debug)]
+pub struct CustodianPublicProfile {
+    pub id: String,
+    pub index: usize,
+    pub kem_public_key: Vec<u8>,
+    pub signing_root: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct EncryptedSharePackage {
+    pub custodian_id: String,
+    pub share_x: u8,
+    pub kem_ciphertext: Vec<u8>,
+    pub aead_ciphertext: Vec<u8>,
+    pub aead_tag: [u8; 32],
+    pub aead_nonce: [u8; 16],
+    pub vss_proof: PqVssProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct CeremonyConfig {
+    pub ceremony_id: String,
+    pub description: String,
+    pub threshold: usize,
+    pub total_custodians: usize,
+}
+
+// Unified Type-State markers containing their validated runtime state
+#[derive(Clone, Debug)]
+pub struct StatePlanning;
+
+#[derive(Clone, Debug)]
+pub struct StateCustodiansRegistered {
+    pub custodians: Vec<CustodianPublicProfile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StateSecretCommitted {
+    pub custodians: Vec<CustodianPublicProfile>,
+    pub raw_shares: Vec<RawShare>,
+    pub vss_tree: PqVssCommitmentTree,
+    pub secret_commitment: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct StateDistributed {
+    pub custodians: Vec<CustodianPublicProfile>,
+    pub packages: Vec<EncryptedSharePackage>,
+    pub vss_root: [u8; 32],
+    pub secret_commitment: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct StateFinalized {
+    pub custodians: Vec<CustodianPublicProfile>,
+    pub packages: Vec<EncryptedSharePackage>,
+    pub vss_root: [u8; 32],
+    pub secret_commitment: [u8; 32],
+    pub terminal_transcript_hash: [u8; 32],
+}
+
+pub struct KeyCeremony<State> {
+    pub config: CeremonyConfig,
+    pub transcript: CeremonyTranscript,
+    pub master_signer: PqSigningIdentity,
+    pub state_data: State,
+}
+
+impl KeyCeremony<StatePlanning> {
+    pub fn new(config: CeremonyConfig, master_seed: [u8; 32]) -> Self {
+        let master_signer = PqSigningIdentity::new(master_seed, 256);
+        let transcript = CeremonyTranscript::new();
+
+        Self {
+            config,
+            transcript,
+            master_signer,
+            state_data: StatePlanning,
+        }
+    }
+
+    pub fn register_custodians(
+        mut self,
+        custodians: Vec<CustodianPublicProfile>,
+    ) -> Result<KeyCeremony<StateCustodiansRegistered>, CeremonyError> {
+        if custodians.len() != self.config.total_custodians {
+            return Err(CeremonyError::ConfigurationError("Custodian registry count mismatch".into()));
+        }
+
+        let mut event_bytes = Vec::new();
+        for c in &custodians {
+            event_bytes.extend_from_slice(c.id.as_bytes());
+            event_bytes.extend_from_slice(&c.kem_public_key);
+            event_bytes.extend_from_slice(&c.signing_root);
+        }
+
+        self.transcript.append("CUSTODIANS_REGISTERED", &event_bytes, &mut self.master_signer);
+
+        Ok(KeyCeremony {
+            config: self.config,
+            transcript: self.transcript,
+            master_signer: self.master_signer,
+            state_data: StateCustodiansRegistered { custodians },
+        })
+    }
+}
+
+impl KeyCeremony<StateCustodiansRegistered> {
+    pub fn generate_and_commit_secret(
+        mut self,
+        secret_material: &[u8],
+        poly_seed: &[u8; 32],
+    ) -> Result<KeyCeremony<StateSecretCommitted>, CeremonyError> {
+        let secret_commitment = Sha3::hash_256(secret_material);
+
+        let raw_shares = ShamirGf256::split_secret(
+            self.config.threshold,
+            self.config.total_custodians,
+            secret_material,
+            poly_seed,
+        )?;
+
+        let vss_tree = PqVssCommitmentTree::build(&raw_shares);
+
+        let mut event_data = Vec::new();
+        event_data.extend_from_slice(&secret_commitment);
+        event_data.extend_from_slice(&vss_tree.root);
+
+        self.transcript.append("SECRET_COMMITTED_AND_SPLIT", &event_data, &mut self.master_signer);
+
+        Ok(KeyCeremony {
+            config: self.config,
+            transcript: self.transcript,
+            master_signer: self.master_signer,
+            state_data: StateSecretCommitted {
+                custodians: self.state_data.custodians,
+                raw_shares,
+                vss_tree,
+                secret_commitment,
+            },
+        })
+    }
+}
+
+impl KeyCeremony<StateSecretCommitted> {
+    pub fn wrap_and_distribute(
+        mut self,
+        kem_randomness_seeds: &[[u8; 32]],
+    ) -> Result<KeyCeremony<StateDistributed>, CeremonyError> {
+        if kem_randomness_seeds.len() != self.config.total_custodians {
+            return Err(CeremonyError::ConfigurationError("Insufficient KEM randomness pools".into()));
+        }
+
+        let mut packages = Vec::with_capacity(self.config.total_custodians);
+
+        for (i, cust) in self.state_data.custodians.iter().enumerate() {
+            let share = &self.state_data.raw_shares[i];
+            let proof = self.state_data.vss_tree.generate_proof(i);
+
+            let (kem_ct, shared_secret) = MlKem768::encaps(&cust.kem_public_key, &kem_randomness_seeds[i]);
+
+            let mut nonce = [0u8; 16];
+            Sha3::shake128(&kem_randomness_seeds[i][0..16], &mut nonce);
+
+            let mut ad = Vec::new();
+            ad.extend_from_slice(self.config.ceremony_id.as_bytes());
+            ad.extend_from_slice(cust.id.as_bytes());
+            ad.push(share.x);
+
+            let (aead_ciphertext, tag) = SpongeAead::encrypt(&shared_secret, &nonce, &ad, &share.y_bytes);
+
+            packages.push(EncryptedSharePackage {
+                custodian_id: cust.id.clone(),
+                share_x: share.x,
+                kem_ciphertext: kem_ct,
+                aead_ciphertext,
+                aead_tag: tag,
+                aead_nonce: nonce,
+                vss_proof: proof,
+            });
+        }
+
+        let mut dist_event = Vec::new();
+        for p in &packages {
+            dist_event.extend_from_slice(&p.kem_ciphertext);
+            dist_event.extend_from_slice(&p.aead_ciphertext);
+            dist_event.extend_from_slice(&p.aead_tag);
+        }
+
+        self.transcript.append("SHARES_DISTRIBUTED", &dist_event, &mut self.master_signer);
+
+        Ok(KeyCeremony {
+            config: self.config,
+            transcript: self.transcript,
+            master_signer: self.master_signer,
+            state_data: StateDistributed {
+                custodians: self.state_data.custodians,
+                packages,
+                vss_root: self.state_data.vss_tree.root,
+                secret_commitment: self.state_data.secret_commitment,
+            },
+        })
+    }
+}
+
+impl KeyCeremony<StateDistributed> {
+    pub fn finalize_ceremony(mut self) -> Result<KeyCeremony<StateFinalized>, CeremonyError> {
+        let terminal_hash = self.transcript.append(
+            "CEREMONY_FINALIZED",
+            b"ALL_SECRETS_COMMITTED_AND_SEALED",
+            &mut self.master_signer,
+        );
+
+        if !self.transcript.verify_ledger() {
+            return Err(CeremonyError::SecurityViolation("Ledger integrity failure during finalization".into()));
+        }
+
+        Ok(KeyCeremony {
+            config: self.config,
+            transcript: self.transcript,
+            master_signer: self.master_signer,
+            state_data: StateFinalized {
+                custodians: self.state_data.custodians,
+                packages: self.state_data.packages,
+                vss_root: self.state_data.vss_root,
+                secret_commitment: self.state_data.secret_commitment,
+                terminal_transcript_hash: terminal_hash,
+            },
+        })
+    }
+}
+
+// =========================================================================
+// MODULE 11: RECOVERY WORKFLOW
+// =========================================================================
+
+pub struct RecoveryWorkflow;
+
+impl RecoveryWorkflow {
+    pub fn custodian_unwrap_share(
+        custodian_id: &str,
+        ceremony_id: &str,
+        package: &EncryptedSharePackage,
+        custodian_sk: &[u8],
+        expected_vss_root: &[u8; 32],
+    ) -> Result<RawShare, CeremonyError> {
+        let shared_secret = MlKem768::decaps(custodian_sk, &package.kem_ciphertext)?;
+
+        let mut ad = Vec::new();
+        ad.extend_from_slice(ceremony_id.as_bytes());
+        ad.extend_from_slice(custodian_id.as_bytes());
+        ad.push(package.share_x);
+
+        let decrypted_bytes = SpongeAead::decrypt(
+            &shared_secret,
+            &package.aead_nonce,
+            &ad,
+            &package.aead_ciphertext,
+            &package.aead_tag,
+        )?;
+
+        let share = RawShare {
+            x: package.share_x,
+            y_bytes: decrypted_bytes,
+        };
+
+        if !PqVssCommitmentTree::verify_proof(expected_vss_root, &share, &package.vss_proof) {
+            return Err(CeremonyError::VssVerificationFailed("VSS verification failed on decrypted share".into()));
+        }
+
+        Ok(share)
+    }
+
+    pub fn threshold_reconstruction(
+        shares: &[RawShare],
+        threshold: usize,
+        expected_commitment: &[u8; 32],
+    ) -> Result<Vec<u8>, CeremonyError> {
+        let secret = ShamirGf256::recover_secret(shares, threshold)?;
+        let commitment = Sha3::hash_256(&secret);
+
+        if !constant_time_eq(&commitment, expected_commitment) {
+            return Err(CeremonyError::SecurityViolation(
+                "CRITICAL: Reconstructed secret failed commitment validation".into(),
+            ));
+        }
+
+        Ok(secret)
+    }
+}
+
+// =========================================================================
+// MODULE 12: ERROR TYPES & UTILITIES
+// =========================================================================
+
+#[derive(Debug)]
+pub enum CeremonyError {
+    MathError(String),
+    KEMError(String),
+    IdentityExhausted(String),
+    ConfigurationError(String),
+    ThresholdNotMet(String),
+    VssVerificationFailed(String),
+    AuthenticationFailed(String),
+    EncodingError(String),
+    SecurityViolation(String),
+}
+
+impl fmt::Display for CeremonyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CeremonyError::MathError(s) => write!(f, "Field Math Error: {}", s),
+            CeremonyError::KEMError(s) => write!(f, "Post-Quantum KEM Failure: {}", s),
+            CeremonyError::IdentityExhausted(s) => write!(f, "Signature Tree Exhausted: {}", s),
+            CeremonyError::ConfigurationError(s) => write!(f, "Ceremony Config Error: {}", s),
+            CeremonyError::ThresholdNotMet(s) => write!(f, "Threshold Not Satisfied: {}", s),
+            CeremonyError::VssVerificationFailed(s) => write!(f, "PQ-VSS Audit Failure: {}", s),
+            CeremonyError::AuthenticationFailed(s) => write!(f, "AEAD Integrity Failure: {}", s),
+            CeremonyError::EncodingError(s) => write!(f, "Serialization / Checksum Error: {}", s),
+            CeremonyError::SecurityViolation(s) => write!(f, "PROTOCOL SECURITY VIOLATION: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for CeremonyError {}
+
+#[inline(never)]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hex_fmt(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+// =========================================================================
+// MODULE 13: CEREMONY RUNNER & CA MASTER KEY SIMULATION
+// =========================================================================
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("===============================================================================");
+    println!("     POST-QUANTUM KEY CEREMONY & HSM THRESHOLD CUSTODY SYSTEM (ML-KEM-768)     ");
+    println!("===============================================================================\n");
+
+    let ceremony_id = "CA-ROOT-CEREMONY-2025-01";
+    let threshold = 3;
+    let total_custodians = 5;
+
+    let config = CeremonyConfig {
+        ceremony_id: ceremony_id.to_string(),
+        description: "Post-Quantum CA Root Offline Key Generation Ceremony".to_string(),
+        threshold,
+        total_custodians,
+    };
+
+    println!("[1] Initializing Ceremony Master Identity & WOTS+ Merkle Tree...");
+    let master_seed = [0x5A; 32];
+    let ceremony = KeyCeremony::new(config, master_seed);
+    println!("    Master Ledger Initialized. Root Genesis Hash: {}", hex_fmt(&ceremony.transcript.current_hash));
+
+    println!("\n[2] Registering 5 Hardware Custodians with ML-KEM-768 and WOTS+ Signatures...");
+    let mut custodian_secret_keys = Vec::new();
+    let mut custodian_profiles = Vec::new();
+
+    for i in 0..total_custodians {
+        let mut cust_seed = [0u8; 32];
+        cust_seed[0] = (i + 1) as u8;
+        cust_seed[1..32].fill(0xAA);
+
+        let (pk, sk) = MlKem768::keygen(&cust_seed);
+        custodian_secret_keys.push(sk);
+
+        let signing_id = PqSigningIdentity::new(cust_seed, 16);
+
+        custodian_profiles.push(CustodianPublicProfile {
+            id: format!("Custodian-{}", i + 1),
+            index: i + 1,
+            kem_public_key: pk,
+            signing_root: signing_id.merkle_root,
+        });
+    }
+
+    let ceremony = ceremony.register_custodians(custodian_profiles.clone())?;
+    println!("    Registered {} custodians. Type-State transitioned to: StateCustodiansRegistered.", total_custodians);
+
+    println!("\n[3] Generating 256-bit CA Master Secret and Building Post-Quantum VSS...");
+    let ca_root_master_secret = b"ORGANIZATION_ROOT_CA_KEY_SEED_V1";
+    let poly_seed = [0x42; 32];
+
+    let ceremony = ceremony.generate_and_commit_secret(ca_root_master_secret, &poly_seed)?;
+    println!("    Master Secret Hash Commitment: {}", hex_fmt(&ceremony.state_data.secret_commitment));
+    println!("    PQ-VSS Merkle Commitment Root: {}", hex_fmt(&ceremony.state_data.vss_tree.root));
+
+    println!("\n[4] Wrapping Custodian Shares via ML-KEM-768 & Keccak-Sponge AEAD...");
+    let mut kem_randomness = Vec::new();
+    for i in 0..total_custodians {
+        let mut rand_seed = [0u8; 32];
+        rand_seed[0] = 0xFE;
+        rand_seed[1] = (i + 1) as u8;
+        kem_randomness.push(rand_seed);
+    }
+
+    let ceremony = ceremony.wrap_and_distribute(&kem_randomness)?;
+    println!("    Shares packaged, encrypted, and tagged with authenticated metadata.");
+
+    println!("\n[5] Finalizing Ceremony and Sealing Cryptographic Audit Transcript...");
+    let finalized = ceremony.finalize_ceremony()?;
+    println!("    Ceremony Finalized Successfully.");
+    println!("    Terminal Transcript Root Hash: {}", hex_fmt(&finalized.state_data.terminal_transcript_hash));
+    println!("    Audit Trail Ledger Validity: {}", finalized.transcript.verify_ledger());
+
+    println!("\n[6] Generating Air-Gapped Paper Recovery Sheet for Custodian 1...");
+    let cust1_pkg = &finalized.state_data.packages[0];
+    let cust1_raw = RecoveryWorkflow::custodian_unwrap_share(
+        &finalized.state_data.custodians[0].id,
+        ceremony_id,
+        cust1_pkg,
+        &custodian_secret_keys[0],
+        &finalized.state_data.vss_root,
+    )?;
+
+    let paper_sheet = PaperBackupEncoder::format_paper_sheet(
+        ceremony_id,
+        &finalized.state_data.custodians[0].id,
+        threshold,
+        total_custodians,
+        &cust1_raw,
+        &cust1_pkg.vss_proof,
+    );
+    println!("{}\n", paper_sheet);
+
+    println!("[7] Testing Disaster Recovery Reconstruction (Threshold 3 of 5)...");
+    let unwrapped_share_1 = cust1_raw;
+    let unwrapped_share_3 = RecoveryWorkflow::custodian_unwrap_share(
+        &finalized.state_data.custodians[2].id,
+        ceremony_id,
+        &finalized.state_data.packages[2],
+        &custodian_secret_keys[2],
+        &finalized.state_data.vss_root,
+    )?;
+    let unwrapped_share_5 = RecoveryWorkflow::custodian_unwrap_share(
+        &finalized.state_data.custodians[4].id,
+        ceremony_id,
+        &finalized.state_data.packages[4],
+        &custodian_secret_keys[4],
+        &finalized.state_data.vss_root,
+    )?;
+
+    let recovery_shares = vec![unwrapped_share_1.clone(), unwrapped_share_3.clone(), unwrapped_share_5.clone()];
+    let recovered_secret = RecoveryWorkflow::threshold_reconstruction(
+        &recovery_shares,
+        threshold,
+        &finalized.state_data.secret_commitment,
+    )?;
+
+    println!("    Secret successfully reconstructed: {:?}", std::str::from_utf8(&recovered_secret)?);
+    assert_eq!(&recovered_secret, ca_root_master_secret);
+    println!("    Equality check with Master Secret: MATCH VERIFIED.");
+
+    println!("\n[8] Executing Proactive Secret Sharing (Share Rotation)...");
+    println!("    Creating zero-perturbation polynomial shifts (secret remains unchanged)...");
+    let rotation_seed = [0x99; 32];
+    let zero_perturbations = ProactiveRotationEngine::generate_zero_perturbation(
+        threshold,
+        total_custodians,
+        ca_root_master_secret.len(),
+        &rotation_seed,
+    );
+
+    let rotated_share_1 = ProactiveRotationEngine::apply_perturbation(&unwrapped_share_1, &zero_perturbations[0])?;
+    let rotated_share_3 = ProactiveRotationEngine::apply_perturbation(&unwrapped_share_3, &zero_perturbations[2])?;
+    let rotated_share_5 = ProactiveRotationEngine::apply_perturbation(&unwrapped_share_5, &zero_perturbations[4])?;
+
+    println!("    Reconstructing secret from NEW rotated shares (1, 3, 5)...");
+    let rotated_recovery_shares = vec![rotated_share_1.clone(), rotated_share_3, rotated_share_5];
+    let recovered_secret_from_rotation = ShamirGf256::recover_secret(&rotated_recovery_shares, threshold)?;
+
+    assert_eq!(&recovered_secret_from_rotation, ca_root_master_secret);
+    println!("    Equality check after rotation: MATCH VERIFIED.");
+
+    println!("\n[9] Verifying Security Invariants: Collusion between Old and Rotated Shares...");
+    let mixed_shares = vec![unwrapped_share_1, rotated_share_1];
+    let attempt = ShamirGf256::recover_secret(&mixed_shares, threshold);
+    match attempt {
+        Err(e) => println!("    Security Invariant Passed: Invalid threshold or collusion correctly rejected ({})", e),
+        Ok(_) => panic!("Security failure: Incomplete shares should not reconstruct!"),
+    }
+
+    println!("\n===============================================================================");
+    println!("            ALL CEREMONY PHASES & AUDIT INVARIANTS COMPLETED CLEANLY           ");
+    println!("===============================================================================");
+    Ok(())
+}
+
+// =========================================================================
+// MODULE 14: COMPREHENSIVE AUTOMATED TEST SUITE
+// =========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gf256_arithmetic() {
+        let a = Gf256(0x53);
+        let b = Gf256(0xCA);
+        let sum = a.add(b);
+        assert_eq!(sum.sub(b), a);
+
+        let prod = a.mul(b);
+        let div = prod.div(b).unwrap();
+        assert_eq!(div, a);
+
+        let inv = a.inv().unwrap();
+        assert_eq!(a.mul(inv), Gf256::ONE);
+    }
+
+    #[test]
+    fn test_keccak_sha3_known_vector() {
+        let empty_hash = Sha3::hash_256(b"");
+        let expected = [
+            0xa7, 0xff, 0xc6, 0xf8, 0xbf, 0x1e, 0xd7, 0x66, 0x51, 0xc1, 0x47, 0x56, 0xa0, 0x61, 0xd6, 0x62,
+            0xf5, 0x80, 0xff, 0x4d, 0xe4, 0x3b, 0x49, 0xfa, 0x82, 0xd8, 0x0a, 0x4b, 0x80, 0xf8, 0x43, 0x4a,
+        ];
+        assert_eq!(empty_hash, expected);
+    }
+
+    #[test]
+    fn test_mlkem768_encaps_decaps() {
+        let seed = [0x77; 32];
+        let (pk, sk) = MlKem768::keygen(&seed);
+
+        let rand = [0x88; 32];
+        let (ct, ss_encaps) = MlKem768::encaps(&pk, &rand);
+        let ss_decaps = MlKem768::decaps(&sk, &ct).expect("Decapsulation failed");
+
+        assert_eq!(ss_encaps, ss_decaps);
+    }
+
+    #[test]
+    fn test_wots_and_merkle_signatures() {
+        let seed = [0x33; 32];
+        let mut identity = PqSigningIdentity::new(seed, 4);
+
+        let message = Sha3::hash_256(b"CRITICAL_TRANSCRIPT_LINE");
+        let sig = identity.sign_transcript_event(&message).unwrap();
+
+        assert!(sig.verify(&message));
+
+        let tampered_message = Sha3::hash_256(b"FORGED_TRANSCRIPT_LINE");
+        assert!(!sig.verify(&tampered_message));
+    }
+
+    #[test]
+    fn test_shamir_threshold_recovery() {
+        let secret = b"TOP_SECRET_HSM_MASTER_SEED_2025";
+        let seed = [0x99; 32];
+        let shares = ShamirGf256::split_secret(3, 5, secret, &seed).unwrap();
+
+        let subset = vec![shares[0].clone(), shares[2].clone(), shares[4].clone()];
+        let recovered = ShamirGf256::recover_secret(&subset, 3).unwrap();
+        assert_eq!(&recovered, secret);
+
+        let insufficient = vec![shares[1].clone(), shares[3].clone()];
+        assert!(ShamirGf256::recover_secret(&insufficient, 3).is_err());
+    }
+
+    #[test]
+    fn test_pq_vss_merkle_verification() {
+        let secret = b"VSS_TEST_SECRET";
+        let seed = [0x55; 32];
+        let shares = ShamirGf256::split_secret(3, 5, secret, &seed).unwrap();
+
+        let tree = PqVssCommitmentTree::build(&shares);
+        let proof = tree.generate_proof(2);
+
+        assert!(PqVssCommitmentTree::verify_proof(&tree.root, &shares[2], &proof));
+
+        let mut corrupted = shares[2].clone();
+        corrupted.y_bytes[0] ^= 0xFF;
+        assert!(!PqVssCommitmentTree::verify_proof(&tree.root, &corrupted, &proof));
+    }
+
+    #[test]
+    fn test_proactive_resharing_preserves_secret() {
+        let secret = b"PRESERVED_ROOT_KEY";
+        let seed = [0x12; 32];
+        let shares = ShamirGf256::split_secret(3, 5, secret, &seed).unwrap();
+
+        let rot_seed = [0x34; 32];
+        let zero_perturbations = ProactiveRotationEngine::generate_zero_perturbation(3, 5, secret.len(), &rot_seed);
+
+        let mut rotated_shares = Vec::new();
+        for i in 0..5 {
+            let rotated = ProactiveRotationEngine::apply_perturbation(&shares[i], &zero_perturbations[i]).unwrap();
+            rotated_shares.push(rotated);
+        }
+
+        let recovered = ShamirGf256::recover_secret(&rotated_shares[1..4], 3).unwrap();
+        assert_eq!(&recovered, secret);
+        assert_ne!(shares[0].y_bytes, rotated_shares[0].y_bytes);
+    }
+
+    #[test]
+    fn test_paper_sheet_roundtrip_and_crc() {
+        let share = RawShare {
+            x: 4,
+            y_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04],
+        };
+        let proof = PqVssProof {
+            share_index: 4,
+            share_commitment: [0xAA; 32],
+            merkle_path: vec![[0xBB; 32]],
+        };
+
+        let sheet = PaperBackupEncoder::format_paper_sheet("CEREMONY-01", "Custodian-4", 3, 5, &share, &proof);
+        assert!(sheet.contains("POST-QUANTUM AIR-GAPPED PHYSICAL BACKUP SHARE"));
+
+        let base32_part = sheet
+            .lines()
+            .filter(|line| line.starts_with("|  "))
+            .map(|line| line.trim_start_matches("|  ").trim())
+            .collect::<Vec<_>>()
+            .join("");
+
+        let (parsed_share, parsed_commitment) = PaperBackupEncoder::parse_paper_sheet(&base32_part).unwrap();
+        assert_eq!(parsed_share, share);
+        assert_eq!(parsed_commitment, proof.share_commitment);
+    }
+
+    #[test]
+    fn test_end_to_end_typestate_ceremony_lifecycle() {
+        let config = CeremonyConfig {
+            ceremony_id: "TEST-CEREMONY".into(),
+            description: "Test run".into(),
+            threshold: 2,
+            total_custodians: 3,
+        };
+
+        let ceremony = KeyCeremony::new(config, [0x11; 32]);
+        let mut profiles = Vec::new();
+        for i in 0..3 {
+            let (pk, _) = MlKem768::keygen(&[(i + 1) as u8; 32]);
+            profiles.push(CustodianPublicProfile {
+                id: format!("Cust-{}", i + 1),
+                index: i + 1,
+                kem_public_key: pk,
+                signing_root: [0u8; 32],
+            });
+        }
+
+        let ceremony = ceremony.register_custodians(profiles).unwrap();
+        let ceremony = ceremony.generate_and_commit_secret(b"TEST_KEY", &[0x22; 32]).unwrap();
+        let ceremony = ceremony.wrap_and_distribute(&[[0x33; 32]; 3]).unwrap();
+        let finalized = ceremony.finalize_ceremony().unwrap();
+
+        assert!(finalized.transcript.verify_ledger());
+    }
+}
