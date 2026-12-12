@@ -1,0 +1,1490 @@
+
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fmt::{self, Display};
+use std::hint::black_box;
+use std::io::{self, BufWriter, Write};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const PAYLOAD_BYTES: usize = 32;
+const CONTEXT_BYTES: usize = 16;
+const CHECK_BYTES: usize = 32;
+const RECORD_BYTES: usize = 64;
+const MAGIC: &[u8; 4] = b"LAB1";
+const VERSION: u8 = 1;
+const TAG_START: usize = RECORD_BYTES - CHECK_BYTES;
+const CONTEXT_START: usize = TAG_START - CONTEXT_BYTES;
+const DEFAULT_SEED: u64 = 2027;
+
+type Payload = [u8; PAYLOAD_BYTES];
+type Context = [u8; CONTEXT_BYTES];
+type Check = [u8; CHECK_BYTES];
+type Record = [u8; RECORD_BYTES];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Request {
+    id: u64,
+    body: Payload,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Deterministic,
+    Hedged,
+}
+
+impl Mode {
+    const ALL: [Self; 2] = [Self::Deterministic, Self::Hedged];
+
+    fn wire(self) -> u8 {
+        match self {
+            Self::Deterministic => 0,
+            Self::Hedged => 1,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::Hedged => "hedged-model",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Guard {
+    None,
+    Verify,
+    Redundant,
+    Both,
+}
+
+impl Guard {
+    const ALL: [Self; 4] = [Self::None, Self::Verify, Self::Redundant, Self::Both];
+
+    fn verifies(self) -> bool {
+        matches!(self, Self::Verify | Self::Both)
+    }
+
+    fn redundant(self) -> bool {
+        matches!(self, Self::Redundant | Self::Both)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Verify => "verify",
+            Self::Redundant => "redundant",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage {
+    CopyInput,
+    DeriveContext,
+    ComputeCheck,
+    Encode,
+    CopyOutput,
+}
+
+impl Stage {
+    const ALL: [Self; 5] = [
+        Self::CopyInput,
+        Self::DeriveContext,
+        Self::ComputeCheck,
+        Self::Encode,
+        Self::CopyOutput,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::CopyInput => "copy-input",
+            Self::DeriveContext => "derive-context",
+            Self::ComputeCheck => "compute-check",
+            Self::Encode => "encode",
+            Self::CopyOutput => "copy-output",
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::CopyInput => PAYLOAD_BYTES,
+            Self::DeriveContext => CONTEXT_BYTES,
+            Self::ComputeCheck => CHECK_BYTES,
+            Self::Encode | Self::CopyOutput => RECORD_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Flip,
+    Skip,
+    Zero,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Flip, Self::Skip, Self::Zero];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flip => "bit-flip",
+            Self::Skip => "modeled-skip",
+            Self::Zero => "zero-buffer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Effect {
+    Flip { bit: usize },
+    Skip,
+    Zero,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scope {
+    Primary,
+    BothPasses,
+}
+
+impl Scope {
+    const ALL: [Self; 2] = [Self::Primary, Self::BothPasses];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::BothPasses => "both-passes",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Fault {
+    stage: Stage,
+    effect: Effect,
+    scope: Scope,
+}
+
+#[derive(Clone, Copy)]
+enum Pass {
+    Primary,
+    Second,
+}
+
+impl Fault {
+    fn for_pass(self, pass: Pass) -> Option<Self> {
+        match (self.scope, pass) {
+            (Scope::Primary, Pass::Second) => None,
+            _ => Some(self),
+        }
+    }
+}
+
+/// A modeled skip leaves the zero-initialized destination unwritten.
+/// Flip and zero apply to the destination after the synthetic operation.
+fn evaluate_stage<const N: usize>(
+    stage: Stage,
+    fault: Option<Fault>,
+    operation: impl FnOnce() -> [u8; N],
+) -> [u8; N] {
+    debug_assert_eq!(stage.bytes(), N);
+    let effect = fault
+        .filter(|item| item.stage == stage)
+        .map(|item| item.effect);
+    if effect == Some(Effect::Skip) {
+        return [0; N];
+    }
+
+    let mut buffer = operation();
+    match effect {
+        Some(Effect::Flip { bit }) => buffer[bit / 8] ^= 1u8 << (bit % 8),
+        Some(Effect::Zero) => buffer.fill(0),
+        _ => {}
+    }
+    buffer
+}
+
+/// Portable, reproducible mixing for public test fixtures and mock records.
+/// This is noncryptographic. Its state and inputs may be shared freely.
+fn mix64(mut word: u64) -> u64 {
+    word ^= word >> 30;
+    word = word.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    word ^= word >> 27;
+    word = word.wrapping_mul(0x94d0_49bb_1331_11eb);
+    word ^ (word >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct FixtureRng(u64);
+
+impl FixtureRng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix64(self.0)
+    }
+
+    fn block<const N: usize>(&mut self) -> [u8; N] {
+        let mut bytes = [0; N];
+        for chunk in bytes.chunks_mut(8) {
+            chunk.copy_from_slice(&self.next().to_le_bytes()[..chunk.len()]);
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fixture {
+    request: Request,
+    sample: Context,
+}
+
+impl Fixture {
+    fn from_seed(seed: u64, index: usize) -> Self {
+        let mut rng = FixtureRng(mix64(seed ^ (index as u64).rotate_left(19)));
+        let mut body = rng.block();
+        // Use structured and all-zero payloads alongside arbitrary bytes so
+        // the campaign includes no-effect cases that must stay in the report.
+        match index % 5 {
+            0 => body.fill(0),
+            1 => body.fill(0xa5),
+            2 => {
+                for (offset, byte) in body.iter_mut().enumerate() {
+                    *byte = offset as u8;
+                }
+            }
+            _ => {}
+        }
+        Self {
+            request: Request {
+                id: rng.next(),
+                body,
+            },
+            sample: rng.block(),
+        }
+    }
+}
+
+fn fold_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    for (index, byte) in bytes.iter().enumerate() {
+        state = mix64(state ^ (u64::from(*byte) | ((index as u64) << 8)));
+    }
+    state
+}
+
+fn context_for(id: u64, body: &Payload, mode: Mode, sample: &Context) -> Context {
+    let base = fold_bytes(id ^ 0x434f_4e54_4558_5431, body);
+    let seed = match mode {
+        Mode::Deterministic => base,
+        Mode::Hedged => fold_bytes(base ^ 0x5341_4d50_4c45_3031, sample),
+    };
+    FixtureRng(seed).block()
+}
+
+fn check_for(id: u64, body: &Payload, mode: Mode, context: &Context) -> Check {
+    let input_state = fold_bytes(id ^ 0x4348_4543_4b31_3031, body);
+    let context_state = fold_bytes(input_state ^ u64::from(mode.wire()), context);
+    FixtureRng(context_state).block()
+}
+
+fn encode_record(id: u64, mode: Mode, context: &Context, check: &Check) -> Record {
+    let mut out = [0; RECORD_BYTES];
+    out[..4].copy_from_slice(MAGIC);
+    out[4] = VERSION;
+    out[5] = mode.wire();
+    out[6..8].copy_from_slice(&(PAYLOAD_BYTES as u16).to_be_bytes());
+    out[8..CONTEXT_START].copy_from_slice(&id.to_be_bytes());
+    out[CONTEXT_START..TAG_START].copy_from_slice(context);
+    out[TAG_START..].copy_from_slice(check);
+    out
+}
+
+/// Checks the bytes that would leave quarantine against the retained fixture.
+/// It evaluates the original request through the reference path, which has
+/// no injection points. It shares the public mock primitives with the passes.
+fn verify_record(record: &Record, fixture: &Fixture, mode: Mode) -> bool {
+    if !record.starts_with(MAGIC)
+        || record[4] != VERSION
+        || record[5] != mode.wire()
+        || record[6..8] != (PAYLOAD_BYTES as u16).to_be_bytes()
+        || record[8..CONTEXT_START] != fixture.request.id.to_be_bytes()
+    {
+        return false;
+    }
+
+    let id = fixture.request.id;
+    let body = &fixture.request.body;
+    let context = context_for(id, body, mode, &fixture.sample);
+    if record[CONTEXT_START..TAG_START] != context {
+        return false;
+    }
+    record[TAG_START..] == check_for(id, body, mode, &context)
+}
+
+fn expected_record(fixture: &Fixture, mode: Mode) -> Record {
+    let id = fixture.request.id;
+    let body = &fixture.request.body;
+    let context = context_for(id, body, mode, &fixture.sample);
+    let check = check_for(id, body, mode, &context);
+    encode_record(id, mode, &context, &check)
+}
+
+fn run_pass(fixture: &Fixture, mode: Mode, fault: Option<Fault>) -> Record {
+    let id = fixture.request.id;
+    let body = evaluate_stage(Stage::CopyInput, fault, || fixture.request.body);
+    let context = evaluate_stage(Stage::DeriveContext, fault, || {
+        context_for(id, &body, mode, &fixture.sample)
+    });
+    let check = evaluate_stage(Stage::ComputeCheck, fault, || {
+        check_for(id, &body, mode, &context)
+    });
+    let encoded = evaluate_stage(Stage::Encode, fault, || {
+        encode_record(id, mode, &context, &check)
+    });
+    evaluate_stage(Stage::CopyOutput, fault, || encoded)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Rejection {
+    Mismatch,
+    Verification,
+}
+
+impl Rejection {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mismatch => "redundancy mismatch",
+            Self::Verification => "verification failure",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decision {
+    Release(Record),
+    Reject(Rejection),
+}
+
+fn evaluate(fixture: &Fixture, mode: Mode, guard: Guard, fault: Option<Fault>) -> Decision {
+    let candidate = run_pass(
+        fixture,
+        mode,
+        fault.and_then(|item| item.for_pass(Pass::Primary)),
+    );
+
+    if guard.redundant() {
+        // Both passes observe the same per-request public entropy sample. A
+        // second entropy draw would make correct hedged records disagree.
+        let replica = run_pass(
+            fixture,
+            mode,
+            fault.and_then(|item| item.for_pass(Pass::Second)),
+        );
+        if candidate != replica {
+            return Decision::Reject(Rejection::Mismatch);
+        }
+    }
+
+    if guard.verifies() && !verify_record(&candidate, fixture, mode) {
+        return Decision::Reject(Rejection::Verification);
+    }
+
+    Decision::Release(candidate)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Counts {
+    attempts: usize,
+    material: usize,
+    detected: usize,
+    escaped: usize,
+    recovered: usize,
+    benign_accepted: usize,
+    benign_rejected: usize,
+    mismatches: usize,
+    verification_failures: usize,
+}
+
+impl Counts {
+    fn observe(&mut self, is_material: bool, expected: &Record, decision: Decision) {
+        self.attempts += 1;
+        self.material += usize::from(is_material);
+        match decision {
+            Decision::Release(record) if record != *expected => self.escaped += 1,
+            Decision::Release(_) if is_material => self.recovered += 1,
+            Decision::Release(_) => self.benign_accepted += 1,
+            Decision::Reject(reason) => {
+                match reason {
+                    Rejection::Mismatch => self.mismatches += 1,
+                    Rejection::Verification => self.verification_failures += 1,
+                }
+                if is_material {
+                    self.detected += 1;
+                } else {
+                    self.benign_rejected += 1;
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, row: Self) {
+        self.attempts += row.attempts;
+        self.material += row.material;
+        self.detected += row.detected;
+        self.escaped += row.escaped;
+        self.recovered += row.recovered;
+        self.benign_accepted += row.benign_accepted;
+        self.benign_rejected += row.benign_rejected;
+        self.mismatches += row.mismatches;
+        self.verification_failures += row.verification_failures;
+    }
+
+    fn rate(self) -> Option<f64> {
+        (self.material != 0).then(|| 100.0 * self.detected as f64 / self.material as f64)
+    }
+
+    fn valid(self) -> bool {
+        self.attempts == self.material + self.benign_accepted + self.benign_rejected
+            && self.material == self.detected + self.escaped + self.recovered
+            && self.mismatches + self.verification_failures == self.detected + self.benign_rejected
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Text,
+    Csv,
+}
+
+#[derive(Clone, Copy)]
+struct CampaignOptions {
+    seed: u64,
+    trials: usize,
+    bits: usize,
+    detail: bool,
+    format: Format,
+}
+
+impl Default for CampaignOptions {
+    fn default() -> Self {
+        Self {
+            seed: DEFAULT_SEED,
+            trials: 10,
+            bits: 16,
+            detail: false,
+            format: Format::Text,
+        }
+    }
+}
+
+fn fault_count(kind: Kind, stage: Stage, bits: usize) -> usize {
+    match kind {
+        Kind::Flip => bits.min(stage.bytes() * 8),
+        Kind::Skip | Kind::Zero => 1,
+    }
+}
+
+fn effect_at(kind: Kind, stage: Stage, sample_index: usize, seed: u64) -> Effect {
+    match kind {
+        Kind::Skip => Effect::Skip,
+        Kind::Zero => Effect::Zero,
+        Kind::Flip => {
+            // Every stage width is a power of two. An odd stride visits
+            // each position once before wrapping, so subsets have no repeats.
+            let width = stage.bytes() * 8;
+            debug_assert!(width.is_power_of_two());
+            let start = mix64(seed) as usize % width;
+            let stride = (mix64(seed ^ 0x464c_4950) as usize % width) | 1;
+            Effect::Flip {
+                bit: (start + stride * sample_index) % width,
+            }
+        }
+    }
+}
+
+fn clean_counts(fixtures: &[Fixture], mode: Mode, guard: Guard) -> Counts {
+    let mut counts = Counts::default();
+    for fixture in fixtures {
+        let expected = expected_record(fixture, mode);
+        counts.observe(false, &expected, evaluate(fixture, mode, guard, None));
+    }
+    counts
+}
+
+fn campaign_row(
+    fixtures: &[Fixture],
+    mode: Mode,
+    kind: Kind,
+    stage: Stage,
+    scope: Scope,
+    options: CampaignOptions,
+) -> [Counts; Guard::ALL.len()] {
+    let mut counts = [Counts::default(); Guard::ALL.len()];
+    for (trial, fixture) in fixtures.iter().enumerate() {
+        let expected = expected_record(fixture, mode);
+        let schedule_seed = options.seed ^ mix64(trial as u64) ^ mix64(stage as u64);
+        for sample_index in 0..fault_count(kind, stage, options.bits) {
+            let fault = Fault {
+                stage,
+                effect: effect_at(kind, stage, sample_index, schedule_seed),
+                scope,
+            };
+            let mut guards = Guard::ALL.into_iter();
+            let baseline = evaluate(fixture, mode, guards.next().unwrap(), Some(fault));
+            let is_material = baseline != Decision::Release(expected);
+            counts[0].observe(is_material, &expected, baseline);
+            for (row, guard) in counts[1..].iter_mut().zip(guards) {
+                row.observe(
+                    is_material,
+                    &expected,
+                    evaluate(fixture, mode, guard, Some(fault)),
+                );
+            }
+        }
+    }
+    counts
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    mode: Mode,
+    guard: Guard,
+    fault: &'static str,
+    scope: &'static str,
+    stage: &'static str,
+    counts: Counts,
+}
+
+fn percent_text(rate: Option<f64>) -> String {
+    match rate {
+        Some(value) => format!("{value:.2}"),
+        None => "n/a".to_owned(),
+    }
+}
+
+fn write_row(out: &mut impl Write, options: CampaignOptions, row: Row) -> io::Result<()> {
+    let Row {
+        mode,
+        guard,
+        fault,
+        scope,
+        stage,
+        counts,
+    } = row;
+    if !counts.valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inconsistent campaign totals",
+        ));
+    }
+
+    let rate = percent_text(counts.rate());
+    match options.format {
+        Format::Text => writeln!(
+            out,
+            "{:<14} {:<10} {fault:<13} {scope:<12} {stage:<15} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            mode.name(),
+            guard.name(),
+            counts.attempts,
+            counts.material,
+            counts.detected,
+            counts.escaped,
+            counts.benign_accepted,
+            counts.benign_rejected,
+            rate,
+        ),
+        Format::Csv => writeln!(
+            out,
+            "{},{},{},{},{},{},{fault},{scope},{stage},{},{},{},{},{},{},{},{},{},{}",
+            options.seed,
+            options.trials,
+            options.bits,
+            VERSION,
+            mode.name(),
+            guard.name(),
+            counts.attempts,
+            counts.material,
+            counts.detected,
+            counts.escaped,
+            counts.recovered,
+            counts.benign_accepted,
+            counts.benign_rejected,
+            counts.mismatches,
+            counts.verification_failures,
+            if counts.rate().is_some() { rate.as_str() } else { "" },
+        ),
+    }
+}
+
+fn campaign(out: &mut impl Write, options: CampaignOptions) -> io::Result<()> {
+    let fixtures: Vec<_> = (0..options.trials)
+        .map(|index| Fixture::from_seed(options.seed, index))
+        .collect();
+
+    match options.format {
+        Format::Text => {
+            writeln!(
+                out,
+                "Synthetic fault campaign | seed={} trials={} max bit positions per stage={}",
+                options.seed, options.trials, options.bits
+            )?;
+            writeln!(
+                out,
+                "{:<14} {:<10} {:<13} {:<12} {:<15} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+                "mode",
+                "guard",
+                "fault",
+                "scope",
+                "stage",
+                "attempts",
+                "material",
+                "detected",
+                "escaped",
+                "benign",
+                "false-r",
+                "detect%"
+            )?;
+        }
+        Format::Csv => writeln!(
+            out,
+            "{}",
+            concat!(
+            "seed,trials,bit_limit,version,mode,guard,fault,scope,stage,",
+            "attempts,material,detected,escaped,recovered,benign_accepted,",
+            "benign_rejected,redundancy_rejects,verification_rejects,detection_percent"
+            )
+        )?,
+    }
+
+    for mode in Mode::ALL {
+        for guard in Guard::ALL {
+            write_row(
+                out,
+                options,
+                Row {
+                    mode,
+                    guard,
+                    fault: "clean",
+                    scope: "none",
+                    stage: "all",
+                    counts: clean_counts(&fixtures, mode, guard),
+                },
+            )?;
+        }
+        for scope in Scope::ALL {
+            for kind in Kind::ALL {
+                let mut totals = [Counts::default(); Guard::ALL.len()];
+                for stage in Stage::ALL {
+                    let counts = campaign_row(&fixtures, mode, kind, stage, scope, options);
+                    for ((total, &count), guard) in totals.iter_mut().zip(&counts).zip(Guard::ALL) {
+                        total.add(count);
+                        if options.detail {
+                            write_row(
+                                out,
+                                options,
+                                Row {
+                                    mode,
+                                    guard,
+                                    fault: kind.name(),
+                                    scope: scope.name(),
+                                    stage: stage.name(),
+                                    counts: count,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                if !options.detail {
+                    for (guard, counts) in Guard::ALL.into_iter().zip(totals) {
+                        write_row(
+                            out,
+                            options,
+                            Row {
+                                mode,
+                                guard,
+                                fault: kind.name(),
+                                scope: scope.name(),
+                                stage: "all",
+                                counts,
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(options.format, Format::Text) {
+        writeln!(out)?;
+        writeln!(
+            out,
+            "Material = unguarded record differs from the clean reference."
+        )?;
+        writeln!(out, "Detect% = rejected material trials / material trials.")?;
+        writeln!(
+            out,
+            "Escaped = changed records released; benign = unchanged records released."
+        )?;
+        writeln!(
+            out,
+            "False-r = benign trials rejected. n/a = zero material trials."
+        )?;
+        writeln!(
+            out,
+            "Both-passes applies the same modeled fault to both computations."
+        )?;
+        writeln!(
+            out,
+            "Results describe this synthetic workload and its modeled fault coverage."
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct BenchOptions {
+    seed: u64,
+    iterations: usize,
+    batches: usize,
+}
+
+impl Default for BenchOptions {
+    fn default() -> Self {
+        Self {
+            seed: DEFAULT_SEED,
+            iterations: 10_000,
+            batches: 11,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Workload {
+    Clean,
+    Injected,
+}
+
+impl Workload {
+    const ALL: [Self; 2] = [Self::Clean, Self::Injected];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Injected => "mixed-fault",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BenchCase {
+    fixture: Fixture,
+    fault: Fault,
+}
+
+fn bench_cases(seed: u64) -> Vec<BenchCase> {
+    (0..256)
+        .map(|index| {
+            let stage = Stage::ALL[index % Stage::ALL.len()];
+            let kind = Kind::ALL[index % Kind::ALL.len()];
+            let scope = Scope::ALL[index % Scope::ALL.len()];
+            BenchCase {
+                fixture: Fixture::from_seed(seed, index),
+                fault: Fault {
+                    stage,
+                    scope,
+                    effect: effect_at(kind, stage, 0, seed ^ index as u64),
+                },
+            }
+        })
+        .collect()
+}
+
+fn run_batch(
+    cases: &[BenchCase],
+    workload: Workload,
+    mode: Mode,
+    guard: Guard,
+    iterations: usize,
+    offset: usize,
+) -> usize {
+    let mut rejected = 0;
+    for index in 0..iterations {
+        let case = &cases[(index + offset) % cases.len()];
+        let fault = match workload {
+            Workload::Clean => None,
+            Workload::Injected => Some(case.fault),
+        };
+        let decision = black_box(evaluate(
+            black_box(&case.fixture),
+            mode,
+            guard,
+            black_box(fault),
+        ));
+        rejected += usize::from(matches!(decision, Decision::Reject(_)));
+    }
+    rejected
+}
+
+#[derive(Debug)]
+struct Measurement {
+    mode: Mode,
+    guard: Guard,
+    ns_per_op: Vec<f64>,
+    rejected: usize,
+}
+
+impl Measurement {
+    fn new(mode: Mode, guard: Guard, batches: usize) -> Self {
+        Self {
+            mode,
+            guard,
+            ns_per_op: Vec::with_capacity(batches),
+            rejected: 0,
+        }
+    }
+
+    /// Nearest-rank percentile of measured batch averages.
+    fn percentile(&self, percent: usize) -> f64 {
+        debug_assert!(!self.ns_per_op.is_empty() && (1..=100).contains(&percent));
+        let rank = (self.ns_per_op.len() * percent + 99) / 100;
+        self.ns_per_op[rank - 1]
+    }
+}
+
+fn benchmark_workload(
+    options: BenchOptions,
+    cases: &[BenchCase],
+    workload: Workload,
+) -> Vec<Measurement> {
+    let mut rows: Vec<_> = Mode::ALL
+        .into_iter()
+        .flat_map(|mode| Guard::ALL.map(|guard| Measurement::new(mode, guard, options.batches)))
+        .collect();
+    let row_count = rows.len();
+
+    // Warm all configurations and rotate the measurement order each batch.
+    // Every configuration sees the same sequence of inputs for a given batch.
+    for row in &rows {
+        black_box(run_batch(cases, workload, row.mode, row.guard, 512, 0));
+    }
+    for batch in 0..options.batches {
+        let offset = (batch * 17) % cases.len();
+        for index in 0..row_count {
+            let row = &mut rows[(index + batch) % row_count];
+            let start = Instant::now();
+            let rejected = run_batch(
+                cases,
+                workload,
+                row.mode,
+                row.guard,
+                options.iterations,
+                offset,
+            );
+            let elapsed = start.elapsed();
+            row.ns_per_op
+                .push(elapsed.as_secs_f64() * 1e9 / options.iterations as f64);
+            row.rejected += rejected;
+        }
+    }
+
+    for row in &mut rows {
+        row.ns_per_op.sort_by(f64::total_cmp);
+    }
+    rows
+}
+
+fn ratio_text(value: f64, baseline: f64) -> String {
+    if baseline > 0.0 {
+        format!("{:.2}x", value / baseline)
+    } else {
+        "n/a".to_owned()
+    }
+}
+
+fn bench(out: &mut impl Write, options: BenchOptions) -> io::Result<()> {
+    let cases = bench_cases(options.seed);
+    writeln!(
+        out,
+        "Synthetic latency | seed={} operations per batch={} batches={}",
+        options.seed, options.iterations, options.batches
+    )?;
+    writeln!(
+        out,
+        "{:<12} {:<14} {:<10} {:>12} {:>12} {:>12} {:>13} {:>10}",
+        "workload",
+        "mode",
+        "guard",
+        "p50 ns/op",
+        "p95 ns/op",
+        "vs det-none",
+        "vs same-mode",
+        "rejects"
+    )?;
+
+    for workload in Workload::ALL {
+        let rows = benchmark_workload(options, &cases, workload);
+        for row in &rows {
+            let median = row.percentile(50);
+            let det_base = rows[0].percentile(50);
+            let same_mode_base = rows
+                .iter()
+                .find(|candidate| candidate.mode == row.mode && candidate.guard == Guard::None)
+                .expect("every mode includes an unguarded row")
+                .percentile(50);
+            writeln!(
+                out,
+                "{:<12} {:<14} {:<10} {:>12.2} {:>12.2} {:>12} {:>13} {:>10}",
+                workload.name(),
+                row.mode.name(),
+                row.guard.name(),
+                median,
+                row.percentile(95),
+                ratio_text(median, det_base),
+                ratio_text(median, same_mode_base),
+                row.rejected,
+            )?;
+        }
+    }
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "Percentiles use whole-batch averages. Lower ns/op is faster."
+    )?;
+    writeln!(out, "Both ratios use baselines from the same workload.")?;
+    writeln!(
+        out,
+        "Fixture generation, oracle classification, and reporting are outside timing."
+    )?;
+    writeln!(
+        out,
+        "Hedged-model timing includes mixing the fixture sample into the context."
+    )?;
+    writeln!(
+        out,
+        "Use release builds and compare runs on the same machine."
+    )?;
+    Ok(())
+}
+
+fn short_result(decision: Decision, expected: &Record) -> &'static str {
+    match decision {
+        Decision::Release(record) if &record == expected => "released clean record",
+        Decision::Release(_) => "released corrupted mock record",
+        Decision::Reject(reason) => reason.name(),
+    }
+}
+
+fn demo(out: &mut impl Write, seed: u64) -> io::Result<()> {
+    let fixture = Fixture::from_seed(seed, 3);
+    let expected = expected_record(&fixture, Mode::Deterministic);
+    writeln!(out, "Synthetic fault-detection walkthrough | seed={seed}")?;
+    writeln!(
+        out,
+        "The mock signing pipeline uses public inputs and produces a consistency record."
+    )?;
+
+    let examples = [
+        ("clean request", None),
+        (
+            "bit flip in the primary output buffer",
+            Some(Fault {
+                stage: Stage::CopyOutput,
+                effect: Effect::Flip { bit: 7 },
+                scope: Scope::Primary,
+            }),
+        ),
+        (
+            "unwritten output buffer in the primary pass",
+            Some(Fault {
+                stage: Stage::CopyOutput,
+                effect: Effect::Skip,
+                scope: Scope::Primary,
+            }),
+        ),
+        (
+            "check buffer cleared in both passes",
+            Some(Fault {
+                stage: Stage::ComputeCheck,
+                effect: Effect::Zero,
+                scope: Scope::BothPasses,
+            }),
+        ),
+    ];
+
+    for (description, fault) in examples {
+        writeln!(out, "\n{description}")?;
+        for guard in Guard::ALL {
+            let decision = evaluate(&fixture, Mode::Deterministic, guard, fault);
+            writeln!(
+                out,
+                "  {:<10} {}",
+                guard.name(),
+                short_result(decision, &expected)
+            )?;
+        }
+    }
+
+    let alternate = Fixture {
+        sample: Fixture::from_seed(seed, 4).sample,
+        ..fixture
+    };
+    writeln!(out, "\nSame request with two fixture entropy samples")?;
+    for mode in Mode::ALL {
+        let same = expected_record(&fixture, mode) == expected_record(&alternate, mode);
+        writeln!(out, "  {:<14} identical records: {same}", mode.name())?;
+    }
+
+    writeln!(
+        out,
+        "\nRun campaign for detection and bench for latency. The entropy samples are reproducible."
+    )?;
+    Ok(())
+}
+
+const HELP: &str = "Offline synthetic fault-detection lab
+
+Usage
+  cargo run --release -- demo [--seed N]
+  cargo run --release -- campaign [--seed N] [--trials N] [--bits N] [--detail] [--format text|csv]
+  cargo run --release -- bench [--seed N] [--iterations N] [--batches N]
+  cargo test --offline
+
+Commands
+  demo       Walk through the synthetic pipeline and guard decisions
+  campaign   Count detection, escapes, and benign cases by fault and guard
+  bench      Time the clean and mixed-fault workloads
+
+Campaign options
+  --trials N    Fixtures per mode (1 to 128, default 10)
+  --bits N      Bit positions per stage and trial (1 to 512, default 16)
+                A stage shorter than N bits uses its full width
+  --detail      Report each pipeline stage separately
+  --format F    text or csv (default text)
+
+Benchmark options
+  --iterations N    Operations per batch (256 to 500000, default 10000)
+  --batches N       Number of batches (3 to 31, default 11)
+
+All three commands accept an unsigned decimal --seed (default 2027).
+";
+
+#[derive(Clone, Copy)]
+enum Command {
+    Help,
+    Demo(u64),
+    Campaign(CampaignOptions),
+    Bench(BenchOptions),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct UsageError(String);
+
+impl Display for UsageError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(out)
+    }
+}
+
+fn bounded(value: &str, flag: &str, min: usize, max: usize) -> Result<usize, UsageError> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|parsed| (min..=max).contains(parsed))
+        .ok_or_else(|| UsageError(format!("{flag} expects an integer between {min} and {max}")))
+}
+
+fn take_value<'a>(
+    args: &mut impl Iterator<Item = &'a str>,
+    flag: &str,
+) -> Result<&'a str, UsageError> {
+    args.next()
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| UsageError(format!("{flag} requires a value")))
+}
+
+fn parse_args<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Command, UsageError> {
+    let Some(command) = args.next() else {
+        return Ok(Command::Demo(DEFAULT_SEED));
+    };
+
+    let allowed: &[&str] = match command {
+        "demo" => &["--seed"],
+        "campaign" => &["--seed", "--trials", "--bits", "--detail", "--format"],
+        "bench" => &["--seed", "--iterations", "--batches"],
+        "help" | "--help" | "-h" if args.next().is_none() => return Ok(Command::Help),
+        "help" | "--help" | "-h" => return Err(UsageError("help takes no arguments".to_owned())),
+        _ => return Err(UsageError(format!("unknown command {command:?}"))),
+    };
+    let mut campaign = CampaignOptions::default();
+    let mut bench = BenchOptions::default();
+    let mut seed = DEFAULT_SEED;
+    let mut seen = Vec::new();
+
+    while let Some(flag) = args.next() {
+        if flag == "--help" || flag == "-h" {
+            return Ok(Command::Help);
+        }
+        if !allowed.contains(&flag) {
+            return Err(UsageError(format!("unknown option {flag:?} for {command}")));
+        }
+        if seen.contains(&flag) {
+            return Err(UsageError(format!("option {flag} was specified twice")));
+        }
+        seen.push(flag);
+
+        match flag {
+            "--detail" => campaign.detail = true,
+            "--seed" => {
+                seed = take_value(&mut args, flag)?.parse().map_err(|_| {
+                    UsageError("--seed expects an unsigned 64-bit integer".to_owned())
+                })?;
+            }
+            "--trials" => campaign.trials = bounded(take_value(&mut args, flag)?, flag, 1, 128)?,
+            "--bits" => campaign.bits = bounded(take_value(&mut args, flag)?, flag, 1, 512)?,
+            "--format" => {
+                campaign.format = match take_value(&mut args, flag)? {
+                    "text" => Format::Text,
+                    "csv" => Format::Csv,
+                    _ => return Err(UsageError("--format expects text or csv".to_owned())),
+                };
+            }
+            "--iterations" => {
+                bench.iterations = bounded(take_value(&mut args, flag)?, flag, 256, 500_000)?;
+            }
+            "--batches" => bench.batches = bounded(take_value(&mut args, flag)?, flag, 3, 31)?,
+            _ => unreachable!("allowed options have a parsing rule"),
+        }
+    }
+
+    campaign.seed = seed;
+    bench.seed = seed;
+    match command {
+        "demo" => Ok(Command::Demo(seed)),
+        "campaign" => Ok(Command::Campaign(campaign)),
+        "bench" => Ok(Command::Bench(bench)),
+        _ => unreachable!("accepted commands have an execution path"),
+    }
+}
+
+fn run(out: &mut impl Write, command: Command) -> io::Result<()> {
+    match command {
+        Command::Help => out.write_all(HELP.as_bytes()),
+        Command::Demo(seed) => demo(out, seed),
+        Command::Campaign(options) => campaign(out, options),
+        Command::Bench(options) => bench(out, options),
+    }
+}
+
+fn main() -> ExitCode {
+    let program_args: Vec<_> = env::args_os().skip(1).collect();
+    let valid_args: Option<Vec<_>> = program_args.iter().map(|arg| arg.to_str()).collect();
+    let command = match valid_args {
+        Some(args) => parse_args(args.into_iter()),
+        None => Err(UsageError(
+            "command arguments must be valid text".to_owned(),
+        )),
+    };
+    let command = match command {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("Invalid arguments: {error}. Run with --help for usage.");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    match run(&mut out, command).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("I/O error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn fixture() -> Fixture {
+        Fixture::from_seed(DEFAULT_SEED, 3)
+    }
+
+    #[test]
+    fn clean_controls_release_expected_bytes_for_every_configuration() {
+        for index in 0..16 {
+            let fixture = Fixture::from_seed(DEFAULT_SEED, index);
+            for mode in Mode::ALL {
+                let expected = expected_record(&fixture, mode);
+                for guard in Guard::ALL {
+                    assert_eq!(
+                        evaluate(&fixture, mode, guard, None),
+                        Decision::Release(expected)
+                    );
+                    assert!(verify_record(&expected, &fixture, mode));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mode_and_sample_binding() {
+        let original = fixture();
+        let mut alternate = original;
+        alternate.sample[0] ^= 0x20;
+        let deterministic = expected_record(&original, Mode::Deterministic);
+        let hedged = expected_record(&original, Mode::Hedged);
+        assert_eq!(
+            deterministic,
+            expected_record(&alternate, Mode::Deterministic)
+        );
+        assert_ne!(hedged, expected_record(&alternate, Mode::Hedged));
+        assert!(!verify_record(&hedged, &alternate, Mode::Hedged));
+        assert!(!verify_record(&deterministic, &original, Mode::Hedged));
+
+        let mut other_request = original;
+        other_request.request.id ^= 1;
+        assert!(!verify_record(&hedged, &other_request, Mode::Hedged));
+        other_request = original;
+        other_request.request.body[1] ^= 0x80;
+        assert!(!verify_record(&hedged, &other_request, Mode::Hedged));
+    }
+
+    #[test]
+    fn verifier_rejects_a_flip_in_every_record_bit() {
+        let fixture = fixture();
+        for mode in Mode::ALL {
+            let expected = expected_record(&fixture, mode);
+            for bit in 0..RECORD_BYTES * 8 {
+                let mut changed = expected;
+                changed[bit / 8] ^= 1u8 << (bit % 8);
+                assert!(!verify_record(&changed, &fixture, mode));
+            }
+        }
+    }
+
+    #[test]
+    fn skip_suppresses_the_operation_and_zero_clears_the_result() {
+        let mut calls = 0;
+        for effect in [Effect::Skip, Effect::Zero] {
+            let fault = Some(Fault {
+                stage: Stage::CopyInput,
+                effect,
+                scope: Scope::Primary,
+            });
+            let result = evaluate_stage(Stage::CopyInput, fault, || {
+                calls += 1;
+                [0xa5; PAYLOAD_BYTES]
+            });
+            assert_eq!(result, [0; PAYLOAD_BYTES]);
+            assert_eq!(calls, usize::from(effect == Effect::Zero));
+        }
+    }
+
+    #[test]
+    fn injection_only_affects_its_designated_stage() {
+        let fault = Some(Fault {
+            stage: Stage::DeriveContext,
+            effect: Effect::Flip {
+                bit: CONTEXT_BYTES * 8 - 1,
+            },
+            scope: Scope::Primary,
+        });
+        assert_eq!(
+            evaluate_stage(Stage::CopyInput, fault, || [7; PAYLOAD_BYTES]),
+            [7; PAYLOAD_BYTES]
+        );
+        let data = evaluate_stage(Stage::DeriveContext, fault, || [0; CONTEXT_BYTES]);
+        assert_eq!(data[CONTEXT_BYTES - 1], 0x80);
+        assert_eq!(data[..CONTEXT_BYTES - 1], [0; CONTEXT_BYTES - 1]);
+    }
+
+    #[test]
+    fn both_passes_can_agree_on_a_corrupted_mock_record() {
+        let fixture = fixture();
+        let mode = Mode::Deterministic;
+        let fault = Fault {
+            stage: Stage::CopyOutput,
+            effect: Effect::Flip { bit: 0 },
+            scope: Scope::BothPasses,
+        };
+        let baseline = evaluate(&fixture, mode, Guard::None, Some(fault));
+        assert_ne!(baseline, Decision::Release(expected_record(&fixture, mode)));
+        assert_eq!(
+            evaluate(&fixture, mode, Guard::Redundant, Some(fault)),
+            baseline
+        );
+        assert_eq!(
+            evaluate(&fixture, mode, Guard::Both, Some(fault)),
+            Decision::Reject(Rejection::Verification)
+        );
+        let primary = Fault {
+            scope: Scope::Primary,
+            ..fault
+        };
+        assert_eq!(
+            evaluate(&fixture, mode, Guard::Both, Some(primary)),
+            Decision::Reject(Rejection::Mismatch)
+        );
+    }
+
+    #[test]
+    fn a_zeroed_zero_input_is_benign() {
+        let fixture = Fixture::from_seed(DEFAULT_SEED, 0);
+        let fault = Fault {
+            stage: Stage::CopyInput,
+            effect: Effect::Zero,
+            scope: Scope::Primary,
+        };
+        let expected = expected_record(&fixture, Mode::Deterministic);
+        let decision = evaluate(&fixture, Mode::Deterministic, Guard::Both, Some(fault));
+        assert_eq!(decision, Decision::Release(expected));
+        let mut counts = Counts::default();
+        counts.observe(false, &expected, decision);
+        assert_eq!(counts.benign_accepted, 1);
+        assert_eq!(counts.material, 0);
+        assert_eq!(counts.rate(), None);
+        assert!(counts.valid());
+    }
+
+    #[test]
+    fn full_bit_schedule_visits_each_position_exactly_once() {
+        for stage in Stage::ALL {
+            for seed in [0, 42, u64::MAX] {
+                let width = stage.bytes() * 8;
+                let mut seen = HashSet::new();
+                for index in 0..fault_count(Kind::Flip, stage, 512) {
+                    let Effect::Flip { bit } = effect_at(Kind::Flip, stage, index, seed) else {
+                        panic!("expected a bit-flip case");
+                    };
+                    assert!(bit < width && seen.insert(bit));
+                }
+                assert_eq!(seen.len(), width);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_matrix_accounting_matches_material_denominators() {
+        let fixture = fixture();
+        let options = CampaignOptions {
+            bits: 5,
+            ..CampaignOptions::default()
+        };
+        for mode in Mode::ALL {
+            for scope in Scope::ALL {
+                let rows =
+                    campaign_row(&[fixture], mode, Kind::Flip, Stage::Encode, scope, options);
+                for row in rows {
+                    assert!(row.valid());
+                    assert_eq!(row.attempts, 5);
+                    assert_eq!(row.material, 5);
+                }
+                assert_eq!(rows[0].escaped, 5);
+                assert_eq!(rows[1].detected, 5);
+                assert_eq!(rows[3].detected, 5);
+                match scope {
+                    Scope::Primary => assert_eq!(rows[2].mismatches, 5),
+                    Scope::BothPasses => assert_eq!(rows[2].escaped, 5),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn csv_has_consistent_columns_and_detailed_totals() {
+        let options = CampaignOptions {
+            format: Format::Csv,
+            detail: true,
+            bits: 2,
+            trials: 1,
+            ..CampaignOptions::default()
+        };
+        let mut bytes = Vec::new();
+        campaign(&mut bytes, options).unwrap();
+        let csv = String::from_utf8(bytes).unwrap();
+        let header = csv.lines().next().unwrap();
+        assert_eq!(header.split(',').count(), 19);
+        for row in csv.lines().skip(1) {
+            assert_eq!(row.split(',').count(), 19);
+        }
+        assert_eq!(csv.lines().count(), 1 + 8 + 8 * 2 * 3 * 5);
+        assert!(csv.contains(",both,bit-flip,primary,encode,2,2,2,0,"));
+    }
+
+    #[test]
+    fn campaign_output_is_reproducible() {
+        let options = CampaignOptions {
+            trials: 2,
+            bits: 4,
+            ..CampaignOptions::default()
+        };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        campaign(&mut left, options).unwrap();
+        campaign(&mut right, options).unwrap();
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn nearest_rank_uses_the_requested_percentile() {
+        let row = Measurement {
+            mode: Mode::Deterministic,
+            guard: Guard::None,
+            ns_per_op: (1..=11).map(f64::from).collect(),
+            rejected: 0,
+        };
+        assert_eq!(row.percentile(50), 6.0);
+        assert_eq!(row.percentile(95), 11.0);
+    }
+
+    #[test]
+    fn benchmark_counts_clean_and_faulted_operations() {
+        let opts = BenchOptions {
+            iterations: 256,
+            batches: 3,
+            seed: DEFAULT_SEED,
+        };
+        let cases = bench_cases(opts.seed);
+        let clean = benchmark_workload(opts, &cases, Workload::Clean);
+        let injected = benchmark_workload(opts, &cases, Workload::Injected);
+        assert_eq!(clean.len(), Mode::ALL.len() * Guard::ALL.len());
+        assert!(clean
+            .iter()
+            .all(|row| row.rejected == 0 && row.ns_per_op.len() == 3));
+        assert!(injected.iter().any(|row| row.rejected > 0));
+    }
+
+    #[test]
+    fn cli_validates_bounds_rejects_duplicates_and_selects_csv() {
+        for args in [
+            &["campaign", "--trials", "0"][..],
+            &["campaign", "--bits", "513"][..],
+            &["campaign", "--seed", "-1"][..],
+            &["campaign", "--seed", "--detail"][..],
+            &["campaign", "--detail", "--detail"][..],
+            &["bench", "--batches", "2"][..],
+            &["bench", "--bits", "4"][..],
+            &["demo", "--seed"][..],
+            &["other"][..],
+        ] {
+            assert!(parse_args(args.iter().copied()).is_err(), "{args:?}");
+        }
+        let cmd =
+            parse_args(["campaign", "--format", "csv", "--seed", "5", "--detail"].into_iter())
+                .unwrap();
+        let Command::Campaign(options) = cmd else {
+            panic!("expected campaign");
+        };
+        assert_eq!(options.seed, 5);
+        assert!(options.detail && matches!(options.format, Format::Csv));
+    }
+}
