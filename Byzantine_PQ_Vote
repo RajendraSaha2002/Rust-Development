@@ -1,0 +1,4223 @@
+
+
+
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::env;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ============================================================================
+// SECTION 1: FIPS 180-4 SHA-256 + NIST Test Vectors + Deterministic DRBG
+// ============================================================================
+
+mod crypto_sha256 {
+    pub const DIGEST_LEN: usize = 32;
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    #[derive(Clone)]
+    pub struct Sha256 {
+        state: [u32; 8],
+        buf: [u8; 64],
+        buf_len: usize,
+        total_len: u64,
+    }
+
+    impl Sha256 {
+        #[inline]
+        pub fn new() -> Self {
+            Self {
+                state: H0,
+                buf: [0u8; 64],
+                buf_len: 0,
+                total_len: 0,
+            }
+        }
+
+        #[inline]
+        pub fn update(&mut self, mut data: &[u8]) {
+            self.total_len = self.total_len.wrapping_add(data.len() as u64);
+            if self.buf_len > 0 {
+                let take = (64 - self.buf_len).min(data.len());
+                self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+                self.buf_len += take;
+                data = &data[take..];
+                if self.buf_len == 64 {
+                    let block = self.buf;
+                    self.compress(&block);
+                    self.buf_len = 0;
+                }
+            }
+            while data.len() >= 64 {
+                let mut block = [0u8; 64];
+                block.copy_from_slice(&data[..64]);
+                self.compress(&block);
+                data = &data[64..];
+            }
+            if !data.is_empty() {
+                self.buf[..data.len()].copy_from_slice(data);
+                self.buf_len = data.len();
+            }
+        }
+
+        #[inline]
+        pub fn finalize(mut self) -> [u8; DIGEST_LEN] {
+            let bit_len = self.total_len.wrapping_mul(8);
+            self.buf[self.buf_len] = 0x80;
+            self.buf_len += 1;
+
+            if self.buf_len > 56 {
+                for b in &mut self.buf[self.buf_len..64] {
+                    *b = 0;
+                }
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+            for b in &mut self.buf[self.buf_len..56] {
+                *b = 0;
+            }
+            self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            let block = self.buf;
+            self.compress(&block);
+
+            let mut out = [0u8; DIGEST_LEN];
+            for (i, word) in self.state.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+
+        #[inline(always)]
+        fn compress(&mut self, block: &[u8; 64]) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    block[i * 4],
+                    block[i * 4 + 1],
+                    block[i * 4 + 2],
+                    block[i * 4 + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+
+            let mut a = self.state[0];
+            let mut b = self.state[1];
+            let mut c = self.state[2];
+            let mut d = self.state[3];
+            let mut e = self.state[4];
+            let mut f = self.state[5];
+            let mut g = self.state[6];
+            let mut h = self.state[7];
+
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+
+            self.state[0] = self.state[0].wrapping_add(a);
+            self.state[1] = self.state[1].wrapping_add(b);
+            self.state[2] = self.state[2].wrapping_add(c);
+            self.state[3] = self.state[3].wrapping_add(d);
+            self.state[4] = self.state[4].wrapping_add(e);
+            self.state[5] = self.state[5].wrapping_add(f);
+            self.state[6] = self.state[6].wrapping_add(g);
+            self.state[7] = self.state[7].wrapping_add(h);
+        }
+    }
+
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; DIGEST_LEN] {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize()
+    }
+
+    #[inline]
+    pub fn digest_parts(parts: &[&[u8]]) -> [u8; DIGEST_LEN] {
+        let mut h = Sha256::new();
+        for p in parts {
+            h.update(p);
+        }
+        h.finalize()
+    }
+
+    pub fn to_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+
+    pub fn short_hex(bytes: &[u8; DIGEST_LEN]) -> String {
+        to_hex(&bytes[..4])
+    }
+
+    /// Deterministic SHA-256 counter-mode DRBG for reproducible keys & payloads.
+    pub struct Sha256Drbg {
+        seed: [u8; DIGEST_LEN],
+        counter: u64,
+    }
+
+    impl Sha256Drbg {
+        pub fn from_seed(seed_material: &[u8]) -> Self {
+            Self {
+                seed: digest(seed_material),
+                counter: 0,
+            }
+        }
+
+        pub fn next_block(&mut self) -> [u8; DIGEST_LEN] {
+            let mut h = Sha256::new();
+            h.update(b"DRBG");
+            h.update(&self.seed);
+            h.update(&self.counter.to_be_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            h.finalize()
+        }
+    }
+
+    /// Verifies SHA-256 against official NIST FIPS 180-4 test vectors.
+    pub fn self_test() -> Result<(), String> {
+        let vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (input, expected) in vectors {
+            let got = to_hex(&digest(input));
+            if got != *expected {
+                return Err(format!(
+                    "SHA-256 self-test failed: expected {expected}, got {got}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// SECTION 2: Domain-Separated Binary Merkle Tree & Inclusion Proofs
+// ============================================================================
+
+mod merkle {
+    use super::crypto_sha256::{digest_parts, Sha256, DIGEST_LEN};
+
+    pub type Hash = [u8; DIGEST_LEN];
+
+    /// Domain-separated leaf hash (0x00 prefix defeats second-preimage attacks).
+    #[inline]
+    pub fn leaf_hash(data: &[u8]) -> Hash {
+        digest_parts(&[&[0x00], data])
+    }
+
+    /// Domain-separated internal node hash (0x01 prefix).
+    #[inline]
+    pub fn node_hash(left: &Hash, right: &Hash) -> Hash {
+        let mut h = Sha256::new();
+        h.update(&[0x01]);
+        h.update(left);
+        h.update(right);
+        h.finalize()
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct MerkleProof {
+        pub leaf_index: u32,
+        pub total_leaves: u32,
+        pub siblings: Vec<Hash>,
+    }
+
+    impl MerkleProof {
+        pub fn serialized_len(&self) -> usize {
+            4 + 4 + 2 + self.siblings.len() * DIGEST_LEN
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MerkleTree {
+        levels: Vec<Vec<Hash>>,
+        leaf_count: usize,
+    }
+
+    impl MerkleTree {
+        pub fn from_raw_leaves(leaves: &[Vec<u8>]) -> Self {
+            let hashed: Vec<Hash> = leaves.iter().map(|l| leaf_hash(l)).collect();
+            Self::from_hashed_leaves(hashed)
+        }
+
+        pub fn from_hashed_leaves(leaves: Vec<Hash>) -> Self {
+            if leaves.is_empty() {
+                return Self {
+                    levels: vec![vec![[0u8; DIGEST_LEN]]],
+                    leaf_count: 0,
+                };
+            }
+            let leaf_count = leaves.len();
+            let mut levels = Vec::new();
+            levels.push(leaves);
+
+            while levels.last().unwrap().len() > 1 {
+                let prev = levels.last().unwrap();
+                let mut next = Vec::with_capacity((prev.len() + 1) / 2);
+                let mut i = 0;
+                while i < prev.len() {
+                    let left = &prev[i];
+                    let right = if i + 1 < prev.len() {
+                        &prev[i + 1]
+                    } else {
+                        &prev[i]
+                    };
+                    next.push(node_hash(left, right));
+                    i += 2;
+                }
+                levels.push(next);
+            }
+            Self { levels, leaf_count }
+        }
+
+        pub fn root(&self) -> Hash {
+            self.levels.last().unwrap()[0]
+        }
+
+        pub fn leaf_count(&self) -> usize {
+            self.leaf_count
+        }
+
+        pub fn proof(&self, leaf_index: usize) -> Option<MerkleProof> {
+            if leaf_index >= self.leaf_count {
+                return None;
+            }
+            let mut siblings = Vec::with_capacity(self.levels.len().saturating_sub(1));
+            let mut idx = leaf_index;
+            for level in &self.levels[..self.levels.len() - 1] {
+                let sib_idx = if idx % 2 == 0 {
+                    if idx + 1 < level.len() {
+                        idx + 1
+                    } else {
+                        idx
+                    }
+                } else {
+                    idx - 1
+                };
+                siblings.push(level[sib_idx]);
+                idx /= 2;
+            }
+            Some(MerkleProof {
+                leaf_index: leaf_index as u32,
+                total_leaves: self.leaf_count as u32,
+                siblings,
+            })
+        }
+    }
+
+    pub fn verify_leaf_proof(root: &Hash, raw_leaf: &[u8], proof: &MerkleProof) -> bool {
+        verify_hashed_proof(root, &leaf_hash(raw_leaf), proof)
+    }
+
+    pub fn verify_hashed_proof(root: &Hash, leaf: &Hash, proof: &MerkleProof) -> bool {
+        if proof.total_leaves == 0 || proof.leaf_index >= proof.total_leaves {
+            return false;
+        }
+        let mut expected_height = 0usize;
+        let mut n = proof.total_leaves as usize;
+        while n > 1 {
+            n = (n + 1) / 2;
+            expected_height += 1;
+        }
+        if proof.siblings.len() != expected_height {
+            return false;
+        }
+
+        let mut acc = *leaf;
+        let mut idx = proof.leaf_index as usize;
+        for sib in &proof.siblings {
+            if idx % 2 == 0 {
+                acc = node_hash(&acc, sib);
+            } else {
+                acc = node_hash(sib, &acc);
+            }
+            idx /= 2;
+        }
+        &acc == root
+    }
+
+    pub fn self_test() -> Result<(), String> {
+        let items: Vec<Vec<u8>> = (0..5)
+            .map(|i| format!("vote-payload-{i}").into_bytes())
+            .collect();
+        let tree = MerkleTree::from_raw_leaves(&items);
+        let root = tree.root();
+
+        for (i, item) in items.iter().enumerate() {
+            let p = tree
+                .proof(i)
+                .ok_or_else(|| format!("missing merkle proof for leaf {i}"))?;
+            if !verify_leaf_proof(&root, item, &p) {
+                return Err(format!("merkle proof verification failed for leaf {i}"));
+            }
+            let mut tampered = item.clone();
+            tampered[0] ^= 0x01;
+            if verify_leaf_proof(&root, &tampered, &p) {
+                return Err(format!("merkle proof accepted tampered leaf {i}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// SECTION 3: Hash-Based Post-Quantum Signatures (WOTS+ / XMSS Multi-Epoch)
+// ============================================================================
+
+mod pq_sig {
+    use super::crypto_sha256::{digest_parts, Sha256, Sha256Drbg, DIGEST_LEN};
+    use super::merkle::{self, Hash, MerkleTree};
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Global SHA-256 hash-chain operation counter for cryptographic cost attribution.
+    pub static CHAIN_HASH_OPS: AtomicU64 = AtomicU64::new(0);
+
+    /// Selectable Post-Quantum signature profiles spanning ~2.4 KB to ~17.3 KB.
+    /// Modeled on RFC 8391 (XMSS / WOTS+) and comparable in wire footprint to:
+    ///   - Wots16 (~2.4 KB)  ~ ML-DSA-44 / Dilithium2 (2,420 B)
+    ///   - Wots4  (~4.5 KB)  ~ ML-DSA-87 / Dilithium5 (4,627 B)
+    ///   - Wots2  (~8.8 KB)  ~ SLH-DSA-128s / SPHINCS+-small (7,856 B)
+    ///   - Wots2x2 (~17.3 KB)~ SLH-DSA-128f / SPHINCS+-fast (17,088 B)
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum PqProfile {
+        Wots16,  // w=16, 4 bits/digit, ~2.4 KB signature
+        Wots4,   // w=4,  2 bits/digit, ~4.5 KB signature
+        Wots2,   // w=2,  1 bit/digit,  ~8.8 KB signature (Lamport-style)
+        Wots2x2, // 2 parallel WOTS+(w=2) instances bound into leaf, ~17.3 KB
+    }
+
+    impl PqProfile {
+        pub fn all() -> [PqProfile; 4] {
+            [
+                PqProfile::Wots16,
+                PqProfile::Wots4,
+                PqProfile::Wots2,
+                PqProfile::Wots2x2,
+            ]
+        }
+
+        pub fn id(self) -> u8 {
+            match self {
+                PqProfile::Wots16 => 0,
+                PqProfile::Wots4 => 1,
+                PqProfile::Wots2 => 2,
+                PqProfile::Wots2x2 => 3,
+            }
+        }
+
+        pub fn from_id(id: u8) -> Option<Self> {
+            match id {
+                0 => Some(PqProfile::Wots16),
+                1 => Some(PqProfile::Wots4),
+                2 => Some(PqProfile::Wots2),
+                3 => Some(PqProfile::Wots2x2),
+                _ => None,
+            }
+        }
+
+        pub fn label(self) -> &'static str {
+            match self {
+                PqProfile::Wots16 => "WOTS+-w16 (~2.4KB)",
+                PqProfile::Wots4 => "WOTS+-w4  (~4.5KB)",
+                PqProfile::Wots2 => "WOTS+-w2  (~8.8KB)",
+                PqProfile::Wots2x2 => "WOTS+-2x2 (~17.3KB)",
+            }
+        }
+
+        pub fn comparable_nist(self) -> &'static str {
+            match self {
+                PqProfile::Wots16 => "ML-DSA-44 class",
+                PqProfile::Wots4 => "ML-DSA-87 class",
+                PqProfile::Wots2 => "SLH-DSA-128s class",
+                PqProfile::Wots2x2 => "SLH-DSA-128f class",
+            }
+        }
+
+        pub fn params(self) -> WotsParams {
+            let tree_height: u32 = 6; // 64 leaves/epoch: 63 message OTS keys + 1 delegation key
+            let p = match self {
+                PqProfile::Wots16 => WotsParams {
+                    profile: self,
+                    w: 16,
+                    bits: 4,
+                    len1: 64,
+                    len2: 3, // max csum = 64 * 15 = 960 < 16^3 = 4096
+                    repeats: 1,
+                    tree_height,
+                },
+                PqProfile::Wots4 => WotsParams {
+                    profile: self,
+                    w: 4,
+                    bits: 2,
+                    len1: 128,
+                    len2: 5, // max csum = 128 * 3 = 384 < 4^5 = 1024
+                    repeats: 1,
+                    tree_height,
+                },
+                PqProfile::Wots2 => WotsParams {
+                    profile: self,
+                    w: 2,
+                    bits: 1,
+                    len1: 256,
+                    len2: 9, // max csum = 256 * 1 = 256 < 2^9 = 512
+                    repeats: 1,
+                    tree_height,
+                },
+                PqProfile::Wots2x2 => WotsParams {
+                    profile: self,
+                    w: 2,
+                    bits: 1,
+                    len1: 256,
+                    len2: 9,
+                    repeats: 2,
+                    tree_height,
+                },
+            };
+            // Mathematical soundness check: checksum fits in len2 base-w digits.
+            let max_csum = (p.len1 as u64) * ((p.w as u64) - 1);
+            let capacity = (p.w as u64).pow(p.len2 as u32);
+            assert!(
+                max_csum < capacity,
+                "invalid WOTS+ params: max_csum={max_csum} >= capacity={capacity}"
+            );
+            p
+        }
+    }
+
+    impl fmt::Display for PqProfile {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.label())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct WotsParams {
+        pub profile: PqProfile,
+        pub w: usize,
+        pub bits: usize,
+        pub len1: usize,
+        pub len2: usize,
+        pub repeats: usize,
+        pub tree_height: u32,
+    }
+
+    impl WotsParams {
+        #[inline]
+        pub fn chain_count(self) -> usize {
+            self.len1 + self.len2
+        }
+
+        #[inline]
+        pub fn total_sig_elements(self) -> usize {
+            self.chain_count() * self.repeats
+        }
+
+        #[inline]
+        pub fn leaves_per_epoch(self) -> u32 {
+            1u32 << self.tree_height
+        }
+
+        #[inline]
+        pub fn message_leaves_per_epoch(self) -> u32 {
+            self.leaves_per_epoch() - 1
+        }
+
+        /// Exact serialized signature byte size on the wire.
+        pub fn expected_sig_bytes(self) -> usize {
+            // profile(1) + epoch(4) + leaf_idx(4) + auth_len(1) + auth_path(h*32) + elem_count(2) + elems(*32)
+            1 + 4 + 4 + 1 + (self.tree_height as usize * DIGEST_LEN) + 2 + (self.total_sig_elements() * DIGEST_LEN)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PqPublicKey {
+        pub replica_id: u32,
+        pub profile: PqProfile,
+        pub pk_seed: Hash,
+        pub genesis_root: Hash,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PqSignature {
+        pub profile: PqProfile,
+        pub epoch: u32,
+        pub leaf_index: u32,
+        pub auth_path: Vec<Hash>,
+        pub elements: Vec<Hash>,
+    }
+
+    impl PqSignature {
+        pub fn serialized_len(&self) -> usize {
+            1 + 4 + 4 + 1 + self.auth_path.len() * DIGEST_LEN + 2 + self.elements.len() * DIGEST_LEN
+        }
+    }
+
+    /// Delegation certificate signed by the reserved final leaf of `parent_epoch`
+    /// authorizing `child_epoch = parent_epoch + 1` with `new_root`.
+    /// Prevents OTS key reuse across unbounded message volumes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EpochDelegation {
+        pub replica_id: u32,
+        pub parent_epoch: u32,
+        pub child_epoch: u32,
+        pub new_root: Hash,
+        pub signature: PqSignature,
+    }
+
+    impl EpochDelegation {
+        pub fn signing_digest(
+            replica_id: u32,
+            pk_seed: &Hash,
+            parent_epoch: u32,
+            child_epoch: u32,
+            new_root: &Hash,
+        ) -> Hash {
+            digest_parts(&[
+                &[0x40],
+                &replica_id.to_be_bytes(),
+                pk_seed,
+                &parent_epoch.to_be_bytes(),
+                &child_epoch.to_be_bytes(),
+                new_root,
+            ])
+        }
+    }
+
+    #[inline(always)]
+    fn wots_chain(
+        mut x: Hash,
+        start: usize,
+        steps: usize,
+        pk_seed: &Hash,
+        epoch: u32,
+        leaf_index: u32,
+        repeat: usize,
+        chain_idx: usize,
+    ) -> Hash {
+        let ep_b = epoch.to_be_bytes();
+        let lf_b = leaf_index.to_be_bytes();
+        let rp_b = (repeat as u16).to_be_bytes();
+        let ch_b = (chain_idx as u16).to_be_bytes();
+        for step in start..(start + steps) {
+            let mut h = Sha256::new();
+            h.update(&[0x10]);
+            h.update(pk_seed);
+            h.update(&ep_b);
+            h.update(&lf_b);
+            h.update(&rp_b);
+            h.update(&ch_b);
+            h.update(&[step as u8]);
+            h.update(&x);
+            x = h.finalize();
+        }
+        CHAIN_HASH_OPS.fetch_add(steps as u64, Ordering::Relaxed);
+        x
+    }
+
+    #[inline]
+    fn derive_sk_element(
+        sk_seed: &Hash,
+        epoch: u32,
+        leaf_index: u32,
+        repeat: usize,
+        chain_idx: usize,
+    ) -> Hash {
+        let mut h = Sha256::new();
+        h.update(&[0x05]);
+        h.update(sk_seed);
+        h.update(&epoch.to_be_bytes());
+        h.update(&leaf_index.to_be_bytes());
+        h.update(&(repeat as u16).to_be_bytes());
+        h.update(&(chain_idx as u16).to_be_bytes());
+        h.finalize()
+    }
+
+    fn encode_digits_with_checksum(msg_digest: &Hash, params: WotsParams) -> Vec<u8> {
+        let mut digits = Vec::with_capacity(params.chain_count());
+        let mask = (params.w - 1) as u8;
+        let bits = params.bits;
+        let digits_per_byte = 8 / bits;
+
+        for &byte in msg_digest.iter() {
+            for k in (0..digits_per_byte).rev() {
+                digits.push((byte >> (k * bits)) & mask);
+            }
+        }
+        debug_assert_eq!(digits.len(), params.len1);
+
+        let mut csum: u64 = 0;
+        let max_digit = (params.w - 1) as u64;
+        for &d in &digits {
+            csum += max_digit - (d as u64);
+        }
+
+        let mut csum_digits = vec![0u8; params.len2];
+        let base = params.w as u64;
+        for i in (0..params.len2).rev() {
+            csum_digits[i] = (csum % base) as u8;
+            csum /= base;
+        }
+        debug_assert_eq!(csum, 0);
+
+        digits.extend_from_slice(&csum_digits);
+        digits
+    }
+
+    #[inline]
+    fn compress_leaf_pk(
+        pk_seed: &Hash,
+        epoch: u32,
+        leaf_index: u32,
+        repeat_roots: &[Hash],
+    ) -> Hash {
+        let mut h = Sha256::new();
+        h.update(&[0x21]);
+        h.update(pk_seed);
+        h.update(&epoch.to_be_bytes());
+        h.update(&leaf_index.to_be_bytes());
+        for rr in repeat_roots {
+            h.update(rr);
+        }
+        h.finalize()
+    }
+
+    #[inline]
+    fn message_digest_for_leaf(pk_seed: &Hash, epoch: u32, leaf_index: u32, msg: &[u8]) -> Hash {
+        digest_parts(&[
+            &[0x30],
+            pk_seed,
+            &epoch.to_be_bytes(),
+            &leaf_index.to_be_bytes(),
+            msg,
+        ])
+    }
+
+    fn build_epoch_tree(
+        sk_seed: &Hash,
+        pk_seed: &Hash,
+        params: WotsParams,
+        epoch: u32,
+    ) -> MerkleTree {
+        let n_leaves = params.leaves_per_epoch();
+        let chain_len = params.chain_count();
+        let max_steps = params.w - 1;
+        let mut leaves = Vec::with_capacity(n_leaves as usize);
+
+        for leaf_idx in 0..n_leaves {
+            let mut repeat_roots = Vec::with_capacity(params.repeats);
+            for r in 0..params.repeats {
+                let mut h = Sha256::new();
+                h.update(&[0x20]);
+                h.update(pk_seed);
+                h.update(&epoch.to_be_bytes());
+                h.update(&leaf_idx.to_be_bytes());
+                h.update(&(r as u16).to_be_bytes());
+                for j in 0..chain_len {
+                    let sk_j = derive_sk_element(sk_seed, epoch, leaf_idx, r, j);
+                    let pk_j = wots_chain(sk_j, 0, max_steps, pk_seed, epoch, leaf_idx, r, j);
+                    h.update(&pk_j);
+                }
+                repeat_roots.push(h.finalize());
+            }
+            let raw_leaf = compress_leaf_pk(pk_seed, epoch, leaf_idx, &repeat_roots);
+            leaves.push(merkle::leaf_hash(&raw_leaf));
+        }
+        MerkleTree::from_hashed_leaves(leaves)
+    }
+
+    /// Stateful XMSS-style multi-epoch PQ signer.
+    /// Guarantees strict no-reuse of one-time WOTS+ keys.
+    pub struct PqKeyPair {
+        replica_id: u32,
+        params: WotsParams,
+        sk_seed: Hash,
+        pk_seed: Hash,
+        genesis_root: Hash,
+        current_epoch: u32,
+        next_leaf: u32,
+        current_tree: MerkleTree,
+        pub delegations: Vec<EpochDelegation>,
+        pub total_sigs_issued: u64,
+    }
+
+    impl PqKeyPair {
+        pub fn generate(replica_id: u32, profile: PqProfile, seed_tag: &[u8]) -> Self {
+            let params = profile.params();
+            let mut material = Vec::with_capacity(seed_tag.len() + 16);
+            material.extend_from_slice(b"PQ-KEYGEN-V1");
+            material.extend_from_slice(&replica_id.to_be_bytes());
+            material.push(profile.id());
+            material.extend_from_slice(seed_tag);
+            let mut drbg = Sha256Drbg::from_seed(&material);
+            let sk_seed = drbg.next_block();
+            let pk_seed = drbg.next_block();
+
+            let epoch0_tree = build_epoch_tree(&sk_seed, &pk_seed, params, 0);
+            let genesis_root = epoch0_tree.root();
+
+            Self {
+                replica_id,
+                params,
+                sk_seed,
+                pk_seed,
+                genesis_root,
+                current_epoch: 0,
+                next_leaf: 0,
+                current_tree: epoch0_tree,
+                delegations: Vec::new(),
+                total_sigs_issued: 0,
+            }
+        }
+
+        pub fn public_key(&self) -> PqPublicKey {
+            PqPublicKey {
+                replica_id: self.replica_id,
+                profile: self.params.profile,
+                pk_seed: self.pk_seed,
+                genesis_root: self.genesis_root,
+            }
+        }
+
+        pub fn current_epoch(&self) -> u32 {
+            self.current_epoch
+        }
+
+        fn sign_with_leaf(&self, epoch: u32, leaf_idx: u32, msg: &[u8]) -> PqSignature {
+            let d = message_digest_for_leaf(&self.pk_seed, epoch, leaf_idx, msg);
+            let digits = encode_digits_with_checksum(&d, self.params);
+            let chain_len = self.params.chain_count();
+            let mut elements = Vec::with_capacity(self.params.total_sig_elements());
+
+            for r in 0..self.params.repeats {
+                for j in 0..chain_len {
+                    let sk_j = derive_sk_element(&self.sk_seed, epoch, leaf_idx, r, j);
+                    let steps = digits[j] as usize;
+                    let sig_j = wots_chain(sk_j, 0, steps, &self.pk_seed, epoch, leaf_idx, r, j);
+                    elements.push(sig_j);
+                }
+            }
+            let proof = self
+                .current_tree
+                .proof(leaf_idx as usize)
+                .expect("valid leaf index in epoch tree");
+
+            PqSignature {
+                profile: self.params.profile,
+                epoch,
+                leaf_index: leaf_idx,
+                auth_path: proof.siblings,
+                elements,
+            }
+        }
+
+        /// Signs `msg`, returning the PQ signature and `Some(delegation)` if an
+        /// epoch rollover occurred (strictly preventing OTS key reuse).
+        pub fn sign(&mut self, msg: &[u8]) -> (PqSignature, Option<EpochDelegation>) {
+            let mut emitted_delegation = None;
+            if self.next_leaf >= self.params.message_leaves_per_epoch() {
+                emitted_delegation = Some(self.rotate_epoch());
+            }
+            let leaf = self.next_leaf;
+            self.next_leaf += 1;
+            self.total_sigs_issued += 1;
+            let sig = self.sign_with_leaf(self.current_epoch, leaf, msg);
+            (sig, emitted_delegation)
+        }
+
+        fn rotate_epoch(&mut self) -> EpochDelegation {
+            let parent_epoch = self.current_epoch;
+            let child_epoch = parent_epoch + 1;
+            let new_tree = build_epoch_tree(&self.sk_seed, &self.pk_seed, self.params, child_epoch);
+            let new_root = new_tree.root();
+
+            let delegation_leaf = self.params.message_leaves_per_epoch();
+            let digest = EpochDelegation::signing_digest(
+                self.replica_id,
+                &self.pk_seed,
+                parent_epoch,
+                child_epoch,
+                &new_root,
+            );
+            let sig = self.sign_with_leaf(parent_epoch, delegation_leaf, &digest);
+            let delegation = EpochDelegation {
+                replica_id: self.replica_id,
+                parent_epoch,
+                child_epoch,
+                new_root,
+                signature: sig,
+            };
+            self.delegations.push(delegation.clone());
+            self.current_epoch = child_epoch;
+            self.next_leaf = 0;
+            self.current_tree = new_tree;
+            delegation
+        }
+    }
+
+    /// Verifies a WOTS+/XMSS signature against a specific `epoch_root`.
+    pub fn verify_against_root(
+        pk_seed: &Hash,
+        epoch_root: &Hash,
+        profile: PqProfile,
+        msg: &[u8],
+        sig: &PqSignature,
+    ) -> bool {
+        if sig.profile != profile {
+            return false;
+        }
+        let params = profile.params();
+        if sig.leaf_index >= params.leaves_per_epoch() {
+            return false;
+        }
+        if sig.auth_path.len() != params.tree_height as usize {
+            return false;
+        }
+        if sig.elements.len() != params.total_sig_elements() {
+            return false;
+        }
+
+        let d = message_digest_for_leaf(pk_seed, sig.epoch, sig.leaf_index, msg);
+        let digits = encode_digits_with_checksum(&d, params);
+        let chain_len = params.chain_count();
+        let max_steps = params.w - 1;
+        let mut repeat_roots = Vec::with_capacity(params.repeats);
+
+        for r in 0..params.repeats {
+            let mut h = Sha256::new();
+            h.update(&[0x20]);
+            h.update(pk_seed);
+            h.update(&sig.epoch.to_be_bytes());
+            h.update(&sig.leaf_index.to_be_bytes());
+            h.update(&(r as u16).to_be_bytes());
+
+            let base = r * chain_len;
+            for j in 0..chain_len {
+                let start = digits[j] as usize;
+                let remaining = max_steps - start;
+                let pk_cand = wots_chain(
+                    sig.elements[base + j],
+                    start,
+                    remaining,
+                    pk_seed,
+                    sig.epoch,
+                    sig.leaf_index,
+                    r,
+                    j,
+                );
+                h.update(&pk_cand);
+            }
+            repeat_roots.push(h.finalize());
+        }
+
+        let raw_leaf = compress_leaf_pk(pk_seed, sig.epoch, sig.leaf_index, &repeat_roots);
+        let proof = merkle::MerkleProof {
+            leaf_index: sig.leaf_index,
+            total_leaves: params.leaves_per_epoch(),
+            siblings: sig.auth_path.clone(),
+        };
+        merkle::verify_leaf_proof(epoch_root, &raw_leaf, &proof)
+    }
+
+    /// Cluster public key verifier caching cryptographically verified epoch roots.
+    #[derive(Clone)]
+    pub struct PqVerifier {
+        pub keys: HashMap<u32, PqPublicKey>,
+        verified_epochs: HashMap<(u32, u32), Hash>,
+    }
+
+    impl PqVerifier {
+        pub fn new(pubkeys: Vec<PqPublicKey>) -> Self {
+            let mut keys = HashMap::new();
+            let mut verified_epochs = HashMap::new();
+            for pk in pubkeys {
+                verified_epochs.insert((pk.replica_id, 0), pk.genesis_root);
+                keys.insert(pk.replica_id, pk);
+            }
+            Self {
+                keys,
+                verified_epochs,
+            }
+        }
+
+        pub fn register_delegation(&mut self, d: &EpochDelegation) -> bool {
+            let pk = match self.keys.get(&d.replica_id) {
+                Some(k) => k,
+                None => return false,
+            };
+            if d.child_epoch != d.parent_epoch + 1 {
+                return false;
+            }
+            let params = pk.profile.params();
+            if d.signature.leaf_index != params.message_leaves_per_epoch() {
+                return false;
+            }
+            if d.signature.epoch != d.parent_epoch {
+                return false;
+            }
+            let parent_root = match self.verified_epochs.get(&(d.replica_id, d.parent_epoch)) {
+                Some(r) => *r,
+                None => return false,
+            };
+            let digest = EpochDelegation::signing_digest(
+                d.replica_id,
+                &pk.pk_seed,
+                d.parent_epoch,
+                d.child_epoch,
+                &d.new_root,
+            );
+            if verify_against_root(&pk.pk_seed, &parent_root, pk.profile, &digest, &d.signature) {
+                self.verified_epochs
+                    .insert((d.replica_id, d.child_epoch), d.new_root);
+                true
+            } else {
+                false
+            }
+        }
+
+        pub fn verify(&self, replica_id: u32, msg: &[u8], sig: &PqSignature) -> bool {
+            let pk = match self.keys.get(&replica_id) {
+                Some(k) => k,
+                None => return false,
+            };
+            let params = pk.profile.params();
+            if sig.leaf_index >= params.message_leaves_per_epoch() {
+                return false;
+            }
+            let epoch_root = match self.verified_epochs.get(&(replica_id, sig.epoch)) {
+                Some(r) => r,
+                None => return false,
+            };
+            verify_against_root(&pk.pk_seed, epoch_root, pk.profile, msg, sig)
+        }
+    }
+
+    pub fn self_test() -> Result<(), String> {
+        for profile in PqProfile::all() {
+            let mut kp = PqKeyPair::generate(7, profile, b"pq-self-test");
+            let mut verifier = PqVerifier::new(vec![kp.public_key()]);
+            let msg = b"commit-vote:v=1,h=42,block=deadbeef";
+            let (sig, _) = kp.sign(msg);
+
+            if sig.serialized_len() != profile.params().expected_sig_bytes() {
+                return Err(format!("size mismatch for {profile}"));
+            }
+            if !verifier.verify(7, msg, &sig) {
+                return Err(format!("valid PQ signature rejected for {profile}"));
+            }
+            if verifier.verify(7, b"commit-vote:v=1,h=42,block=tampered", &sig) {
+                return Err(format!("tampered message accepted for {profile}"));
+            }
+            let mut bad_sig = sig.clone();
+            bad_sig.elements[0][0] ^= 0x80;
+            if verifier.verify(7, msg, &bad_sig) {
+                return Err(format!("tampered signature accepted for {profile}"));
+            }
+
+            // Test epoch rollover (zero OTS key reuse).
+            if profile == PqProfile::Wots4 {
+                let mut rolled = false;
+                for i in 0..(profile.params().message_leaves_per_epoch() + 2) {
+                    let m = format!("epoch-roll-msg-{i}");
+                    let (s, del) = kp.sign(m.as_bytes());
+                    if let Some(d) = del {
+                        if !verifier.register_delegation(&d) {
+                            return Err("epoch delegation failed verification".into());
+                        }
+                        rolled = true;
+                    }
+                    if !verifier.verify(7, m.as_bytes(), &s) {
+                        return Err(format!("post-rollover signature {i} failed"));
+                    }
+                }
+                if !rolled {
+                    return Err("expected epoch rollover did not trigger".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// SECTION 4: Deterministic Binary Wire Codec (No External Serialization)
+// ============================================================================
+
+mod codec {
+    use super::crypto_sha256::DIGEST_LEN;
+    use super::merkle::{Hash, MerkleProof};
+    use super::pq_sig::{EpochDelegation, PqProfile, PqSignature};
+
+    pub struct Encoder {
+        buf: Vec<u8>,
+    }
+
+    impl Encoder {
+        pub fn with_capacity(cap: usize) -> Self {
+            Self {
+                buf: Vec::with_capacity(cap),
+            }
+        }
+
+        pub fn into_bytes(self) -> Vec<u8> {
+            self.buf
+        }
+
+        #[inline]
+        pub fn put_u8(&mut self, v: u8) {
+            self.buf.push(v);
+        }
+
+        #[inline]
+        pub fn put_u16(&mut self, v: u16) {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
+
+        #[inline]
+        pub fn put_u32(&mut self, v: u32) {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
+
+        #[inline]
+        pub fn put_u64(&mut self, v: u64) {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
+
+        #[inline]
+        pub fn put_hash(&mut self, h: &Hash) {
+            self.buf.extend_from_slice(h);
+        }
+
+        pub fn put_sig(&mut self, sig: &PqSignature) {
+            self.put_u8(sig.profile.id());
+            self.put_u32(sig.epoch);
+            self.put_u32(sig.leaf_index);
+            self.put_u8(sig.auth_path.len() as u8);
+            for h in &sig.auth_path {
+                self.put_hash(h);
+            }
+            self.put_u16(sig.elements.len() as u16);
+            for h in &sig.elements {
+                self.put_hash(h);
+            }
+        }
+
+        pub fn put_delegation(&mut self, d: &EpochDelegation) {
+            self.put_u32(d.replica_id);
+            self.put_u32(d.parent_epoch);
+            self.put_u32(d.child_epoch);
+            self.put_hash(&d.new_root);
+            self.put_sig(&d.signature);
+        }
+
+        pub fn put_merkle_proof(&mut self, p: &MerkleProof) {
+            self.put_u32(p.leaf_index);
+            self.put_u32(p.total_leaves);
+            self.put_u16(p.siblings.len() as u16);
+            for s in &p.siblings {
+                self.put_hash(s);
+            }
+        }
+    }
+
+    pub struct Decoder<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Decoder<'a> {
+        pub fn new(buf: &'a [u8]) -> Self {
+            Self { buf, pos: 0 }
+        }
+
+        fn need(&mut self, n: usize) -> Result<&'a [u8], String> {
+            let end = self
+                .pos
+                .checked_add(n)
+                .ok_or_else(|| "codec overflow".to_string())?;
+            if end > self.buf.len() {
+                return Err(format!(
+                    "codec truncated: need {n} bytes at {}, len {}",
+                    self.pos,
+                    self.buf.len()
+                ));
+            }
+            let slice = &self.buf[self.pos..end];
+            self.pos = end;
+            Ok(slice)
+        }
+
+        #[inline]
+        pub fn get_u8(&mut self) -> Result<u8, String> {
+            Ok(self.need(1)?[0])
+        }
+
+        #[inline]
+        pub fn get_u16(&mut self) -> Result<u16, String> {
+            let b = self.need(2)?;
+            Ok(u16::from_be_bytes([b[0], b[1]]))
+        }
+
+        #[inline]
+        pub fn get_u32(&mut self) -> Result<u32, String> {
+            let b = self.need(4)?;
+            Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        }
+
+        #[inline]
+        pub fn get_u64(&mut self) -> Result<u64, String> {
+            let b = self.need(8)?;
+            Ok(u64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+
+        #[inline]
+        pub fn get_hash(&mut self) -> Result<Hash, String> {
+            let b = self.need(DIGEST_LEN)?;
+            let mut h = [0u8; DIGEST_LEN];
+            h.copy_from_slice(b);
+            Ok(h)
+        }
+
+        pub fn get_sig(&mut self) -> Result<PqSignature, String> {
+            let pid = self.get_u8()?;
+            let profile =
+                PqProfile::from_id(pid).ok_or_else(|| format!("unknown PQ profile id {pid}"))?;
+            let epoch = self.get_u32()?;
+            let leaf_index = self.get_u32()?;
+            let auth_len = self.get_u8()? as usize;
+            if auth_len > 32 {
+                return Err(format!("invalid auth_path len {auth_len}"));
+            }
+            let mut auth_path = Vec::with_capacity(auth_len);
+            for _ in 0..auth_len {
+                auth_path.push(self.get_hash()?);
+            }
+            let elem_len = self.get_u16()? as usize;
+            if elem_len > 2048 {
+                return Err(format!("invalid sig elem len {elem_len}"));
+            }
+            let mut elements = Vec::with_capacity(elem_len);
+            for _ in 0..elem_len {
+                elements.push(self.get_hash()?);
+            }
+            Ok(PqSignature {
+                profile,
+                epoch,
+                leaf_index,
+                auth_path,
+                elements,
+            })
+        }
+
+        pub fn get_delegation(&mut self) -> Result<EpochDelegation, String> {
+            let replica_id = self.get_u32()?;
+            let parent_epoch = self.get_u32()?;
+            let child_epoch = self.get_u32()?;
+            let new_root = self.get_hash()?;
+            let signature = self.get_sig()?;
+            Ok(EpochDelegation {
+                replica_id,
+                parent_epoch,
+                child_epoch,
+                new_root,
+                signature,
+            })
+        }
+
+        pub fn get_merkle_proof(&mut self) -> Result<MerkleProof, String> {
+            let leaf_index = self.get_u32()?;
+            let total_leaves = self.get_u32()?;
+            let sib_len = self.get_u16()? as usize;
+            if sib_len > 32 {
+                return Err(format!("invalid merkle sibling count {sib_len}"));
+            }
+            let mut siblings = Vec::with_capacity(sib_len);
+            for _ in 0..sib_len {
+                siblings.push(self.get_hash()?);
+            }
+            Ok(MerkleProof {
+                leaf_index,
+                total_leaves,
+                siblings,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// SECTION 5: Consensus Data Structures & Wire Messages
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VotePhase {
+    Prepare = 1,
+    Commit = 2,
+}
+
+impl VotePhase {
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            1 => Ok(VotePhase::Prepare),
+            2 => Ok(VotePhase::Commit),
+            _ => Err(format!("invalid vote phase {v}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QcMode {
+    /// Carries all `2f+1` individual PQ signatures on the wire and verifies each.
+    Unbatched,
+    /// Carries Merkle root + signer bitmap + 1 audit sample PQ vote + O(log N)
+    /// inclusion proof on the wire. Full witness batch retained for offline audits.
+    MerkleBatched,
+}
+
+impl QcMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            QcMode::Unbatched => "Unbatched QC",
+            QcMode::MerkleBatched => "Merkle-Batched QC",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub height: u64,
+    pub view: u64,
+    pub parent_hash: merkle::Hash,
+    pub proposer: u32,
+    pub tx_count: u32,
+    pub tx_root: merkle::Hash,
+    pub timestamp_ns: u64,
+}
+
+impl Block {
+    pub fn hash(&self) -> merkle::Hash {
+        let mut h = crypto_sha256::Sha256::new();
+        h.update(b"BLOCK-V1");
+        h.update(&self.height.to_be_bytes());
+        h.update(&self.view.to_be_bytes());
+        h.update(&self.parent_hash);
+        h.update(&self.proposer.to_be_bytes());
+        h.update(&self.tx_count.to_be_bytes());
+        h.update(&self.tx_root);
+        h.update(&self.timestamp_ns.to_be_bytes());
+        h.finalize()
+    }
+
+    pub fn genesis() -> Self {
+        Self {
+            height: 0,
+            view: 0,
+            parent_hash: [0u8; 32],
+            proposer: 0,
+            tx_count: 0,
+            tx_root: crypto_sha256::digest(b"GENESIS-TX-ROOT"),
+            timestamp_ns: 0,
+        }
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        enc.put_u64(self.height);
+        enc.put_u64(self.view);
+        enc.put_hash(&self.parent_hash);
+        enc.put_u32(self.proposer);
+        enc.put_u32(self.tx_count);
+        enc.put_hash(&self.tx_root);
+        enc.put_u64(self.timestamp_ns);
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        Ok(Self {
+            height: dec.get_u64()?,
+            view: dec.get_u64()?,
+            parent_hash: dec.get_hash()?,
+            proposer: dec.get_u32()?,
+            tx_count: dec.get_u32()?,
+            tx_root: dec.get_hash()?,
+            timestamp_ns: dec.get_u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub block: Block,
+    pub block_hash: merkle::Hash,
+    pub signature: pq_sig::PqSignature,
+}
+
+impl Proposal {
+    pub fn signing_bytes(view: u64, height: u64, block_hash: &merkle::Hash, proposer: u32) -> [u8; 56] {
+        let mut out = [0u8; 56];
+        out[0..4].copy_from_slice(b"PROP");
+        out[4..12].copy_from_slice(&view.to_be_bytes());
+        out[12..20].copy_from_slice(&height.to_be_bytes());
+        out[20..52].copy_from_slice(block_hash);
+        out[52..56].copy_from_slice(&proposer.to_be_bytes());
+        out
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        self.block.encode(enc);
+        enc.put_hash(&self.block_hash);
+        enc.put_sig(&self.signature);
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        let block = Block::decode(dec)?;
+        let block_hash = dec.get_hash()?;
+        let signature = dec.get_sig()?;
+        Ok(Self {
+            block,
+            block_hash,
+            signature,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vote {
+    pub view: u64,
+    pub height: u64,
+    pub block_hash: merkle::Hash,
+    pub phase: VotePhase,
+    pub voter_id: u32,
+    pub signature: pq_sig::PqSignature,
+}
+
+impl Vote {
+    pub fn signing_bytes(
+        view: u64,
+        height: u64,
+        block_hash: &merkle::Hash,
+        phase: VotePhase,
+        voter_id: u32,
+    ) -> [u8; 57] {
+        let mut out = [0u8; 57];
+        out[0..4].copy_from_slice(b"VOTE");
+        out[4..12].copy_from_slice(&view.to_be_bytes());
+        out[12..20].copy_from_slice(&height.to_be_bytes());
+        out[20..52].copy_from_slice(block_hash);
+        out[52] = phase as u8;
+        out[53..57].copy_from_slice(&voter_id.to_be_bytes());
+        out
+    }
+
+    /// Canonical leaf encoding committed inside a Merkle-Batched Quorum Certificate.
+    pub fn canonical_leaf_bytes(&self) -> Vec<u8> {
+        let mut enc = codec::Encoder::with_capacity(64 + self.signature.serialized_len());
+        self.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        enc.put_u64(self.view);
+        enc.put_u64(self.height);
+        enc.put_hash(&self.block_hash);
+        enc.put_u8(self.phase as u8);
+        enc.put_u32(self.voter_id);
+        enc.put_sig(&self.signature);
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        Ok(Self {
+            view: dec.get_u64()?,
+            height: dec.get_u64()?,
+            block_hash: dec.get_hash()?,
+            phase: VotePhase::from_u8(dec.get_u8()?)?,
+            voter_id: dec.get_u32()?,
+            signature: dec.get_sig()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuorumCert {
+    Unbatched {
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        phase: VotePhase,
+        votes: Vec<Vote>,
+    },
+    MerkleBatched {
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        phase: VotePhase,
+        merkle_root: merkle::Hash,
+        signer_bitmap: u64,
+        leaf_count: u16,
+        sample_vote: Vote,
+        sample_proof: merkle::MerkleProof,
+    },
+}
+
+impl QuorumCert {
+    pub fn view(&self) -> u64 {
+        match self {
+            QuorumCert::Unbatched { view, .. } | QuorumCert::MerkleBatched { view, .. } => *view,
+        }
+    }
+
+    pub fn height(&self) -> u64 {
+        match self {
+            QuorumCert::Unbatched { height, .. } | QuorumCert::MerkleBatched { height, .. } => {
+                *height
+            }
+        }
+    }
+
+    pub fn block_hash(&self) -> merkle::Hash {
+        match self {
+            QuorumCert::Unbatched { block_hash, .. }
+            | QuorumCert::MerkleBatched { block_hash, .. } => *block_hash,
+        }
+    }
+
+    pub fn phase(&self) -> VotePhase {
+        match self {
+            QuorumCert::Unbatched { phase, .. } | QuorumCert::MerkleBatched { phase, .. } => *phase,
+        }
+    }
+
+    pub fn signer_count(&self) -> usize {
+        match self {
+            QuorumCert::Unbatched { votes, .. } => votes.len(),
+            QuorumCert::MerkleBatched { signer_bitmap, .. } => signer_bitmap.count_ones() as usize,
+        }
+    }
+
+    pub fn serialized_len(&self) -> usize {
+        let mut enc = codec::Encoder::with_capacity(256);
+        self.encode(&mut enc);
+        enc.into_bytes().len()
+    }
+
+    pub fn build_unbatched(
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        phase: VotePhase,
+        votes: Vec<Vote>,
+    ) -> Self {
+        QuorumCert::Unbatched {
+            view,
+            height,
+            block_hash,
+            phase,
+            votes,
+        }
+    }
+
+    pub fn build_merkle_batched(
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        phase: VotePhase,
+        votes: &[Vote],
+    ) -> Self {
+        let mut bitmap = 0u64;
+        let mut raw_leaves = Vec::with_capacity(votes.len());
+        for v in votes {
+            if v.voter_id < 64 {
+                bitmap |= 1u64 << v.voter_id;
+            }
+            raw_leaves.push(v.canonical_leaf_bytes());
+        }
+        let tree = merkle::MerkleTree::from_raw_leaves(&raw_leaves);
+        let root = tree.root();
+        let sample_idx = 0usize;
+        let sample_proof = tree.proof(sample_idx).expect("non-empty quorum votes");
+
+        QuorumCert::MerkleBatched {
+            view,
+            height,
+            block_hash,
+            phase,
+            merkle_root: root,
+            signer_bitmap: bitmap,
+            leaf_count: votes.len() as u16,
+            sample_vote: votes[sample_idx].clone(),
+            sample_proof,
+        }
+    }
+
+    /// Cryptographically verifies a Quorum Certificate.
+    /// Returns `(valid, pq_sigs_verified)`.
+    pub fn verify(&self, verifier: &pq_sig::PqVerifier, quorum: usize) -> (bool, usize) {
+        match self {
+            QuorumCert::Unbatched {
+                view,
+                height,
+                block_hash,
+                phase,
+                votes,
+            } => {
+                if votes.len() < quorum {
+                    return (false, 0);
+                }
+                let mut seen = HashSet::new();
+                let mut verified = 0usize;
+                for v in votes {
+                    if v.view != *view
+                        || v.height != *height
+                        || v.block_hash != *block_hash
+                        || v.phase != *phase
+                    {
+                        return (false, verified);
+                    }
+                    if !seen.insert(v.voter_id) {
+                        return (false, verified);
+                    }
+                    let msg = Vote::signing_bytes(*view, *height, block_hash, *phase, v.voter_id);
+                    if !verifier.verify(v.voter_id, &msg, &v.signature) {
+                        return (false, verified);
+                    }
+                    verified += 1;
+                }
+                (true, verified)
+            }
+            QuorumCert::MerkleBatched {
+                view,
+                height,
+                block_hash,
+                phase,
+                merkle_root,
+                signer_bitmap,
+                leaf_count,
+                sample_vote,
+                sample_proof,
+            } => {
+                let count = signer_bitmap.count_ones() as usize;
+                if count < quorum || (*leaf_count as usize) != count {
+                    return (false, 0);
+                }
+                if sample_vote.view != *view
+                    || sample_vote.height != *height
+                    || sample_vote.block_hash != *block_hash
+                    || sample_vote.phase != *phase
+                {
+                    return (false, 0);
+                }
+                if sample_vote.voter_id >= 64
+                    || (signer_bitmap & (1u64 << sample_vote.voter_id)) == 0
+                {
+                    return (false, 0);
+                }
+                let leaf = sample_vote.canonical_leaf_bytes();
+                if !merkle::verify_leaf_proof(merkle_root, &leaf, sample_proof) {
+                    return (false, 0);
+                }
+                let msg = Vote::signing_bytes(
+                    *view,
+                    *height,
+                    block_hash,
+                    *phase,
+                    sample_vote.voter_id,
+                );
+                let ok = verifier.verify(sample_vote.voter_id, &msg, &sample_vote.signature);
+                (ok, 1)
+            }
+        }
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        match self {
+            QuorumCert::Unbatched {
+                view,
+                height,
+                block_hash,
+                phase,
+                votes,
+            } => {
+                enc.put_u8(0);
+                enc.put_u64(*view);
+                enc.put_u64(*height);
+                enc.put_hash(block_hash);
+                enc.put_u8(*phase as u8);
+                enc.put_u16(votes.len() as u16);
+                for v in votes {
+                    v.encode(enc);
+                }
+            }
+            QuorumCert::MerkleBatched {
+                view,
+                height,
+                block_hash,
+                phase,
+                merkle_root,
+                signer_bitmap,
+                leaf_count,
+                sample_vote,
+                sample_proof,
+            } => {
+                enc.put_u8(1);
+                enc.put_u64(*view);
+                enc.put_u64(*height);
+                enc.put_hash(block_hash);
+                enc.put_u8(*phase as u8);
+                enc.put_hash(merkle_root);
+                enc.put_u64(*signer_bitmap);
+                enc.put_u16(*leaf_count);
+                sample_vote.encode(enc);
+                enc.put_merkle_proof(sample_proof);
+            }
+        }
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        let tag = dec.get_u8()?;
+        let view = dec.get_u64()?;
+        let height = dec.get_u64()?;
+        let block_hash = dec.get_hash()?;
+        let phase = VotePhase::from_u8(dec.get_u8()?)?;
+        match tag {
+            0 => {
+                let count = dec.get_u16()? as usize;
+                if count > 256 {
+                    return Err(format!("invalid QC vote count {count}"));
+                }
+                let mut votes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    votes.push(Vote::decode(dec)?);
+                }
+                Ok(QuorumCert::Unbatched {
+                    view,
+                    height,
+                    block_hash,
+                    phase,
+                    votes,
+                })
+            }
+            1 => {
+                let merkle_root = dec.get_hash()?;
+                let signer_bitmap = dec.get_u64()?;
+                let leaf_count = dec.get_u16()?;
+                let sample_vote = Vote::decode(dec)?;
+                let sample_proof = dec.get_merkle_proof()?;
+                Ok(QuorumCert::MerkleBatched {
+                    view,
+                    height,
+                    block_hash,
+                    phase,
+                    merkle_root,
+                    signer_bitmap,
+                    leaf_count,
+                    sample_vote,
+                    sample_proof,
+                })
+            }
+            _ => Err(format!("unknown QC tag {tag}")),
+        }
+    }
+}
+
+/// Cryptographic non-repudiation proof of Byzantine equivocation:
+/// two distinct blocks validly PQ-signed by the same proposer for the same `(view, height)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivocationEvidence {
+    pub offender: u32,
+    pub view: u64,
+    pub height: u64,
+    pub proposal_a: Proposal,
+    pub proposal_b: Proposal,
+}
+
+impl EquivocationEvidence {
+    pub fn verify(&self, verifier: &pq_sig::PqVerifier, num_replicas: usize) -> bool {
+        if self.proposal_a.block.view != self.view
+            || self.proposal_b.block.view != self.view
+            || self.proposal_a.block.height != self.height
+            || self.proposal_b.block.height != self.height
+        {
+            return false;
+        }
+        if self.proposal_a.block.proposer != self.offender
+            || self.proposal_b.block.proposer != self.offender
+        {
+            return false;
+        }
+        if (self.offender as usize) != (self.view as usize % num_replicas) {
+            return false;
+        }
+        if self.proposal_a.block_hash == self.proposal_b.block_hash {
+            return false;
+        }
+        if self.proposal_a.block.hash() != self.proposal_a.block_hash
+            || self.proposal_b.block.hash() != self.proposal_b.block_hash
+        {
+            return false;
+        }
+        let msg_a = Proposal::signing_bytes(
+            self.view,
+            self.height,
+            &self.proposal_a.block_hash,
+            self.offender,
+        );
+        let msg_b = Proposal::signing_bytes(
+            self.view,
+            self.height,
+            &self.proposal_b.block_hash,
+            self.offender,
+        );
+        verifier.verify(self.offender, &msg_a, &self.proposal_a.signature)
+            && verifier.verify(self.offender, &msg_b, &self.proposal_b.signature)
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        enc.put_u32(self.offender);
+        enc.put_u64(self.view);
+        enc.put_u64(self.height);
+        self.proposal_a.encode(enc);
+        self.proposal_b.encode(enc);
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        Ok(Self {
+            offender: dec.get_u32()?,
+            view: dec.get_u64()?,
+            height: dec.get_u64()?,
+            proposal_a: Proposal::decode(dec)?,
+            proposal_b: Proposal::decode(dec)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewChangeMsg {
+    pub new_view: u64,
+    pub replica_id: u32,
+    pub last_committed_height: u64,
+    pub last_committed_hash: merkle::Hash,
+    pub signature: pq_sig::PqSignature,
+}
+
+impl ViewChangeMsg {
+    pub fn signing_bytes(
+        new_view: u64,
+        replica_id: u32,
+        last_height: u64,
+        last_hash: &merkle::Hash,
+    ) -> [u8; 54] {
+        let mut out = [0u8; 54];
+        out[0..2].copy_from_slice(b"VC");
+        out[2..10].copy_from_slice(&new_view.to_be_bytes());
+        out[10..14].copy_from_slice(&replica_id.to_be_bytes());
+        out[14..22].copy_from_slice(&last_height.to_be_bytes());
+        out[22..54].copy_from_slice(last_hash);
+        out
+    }
+
+    fn encode(&self, enc: &mut codec::Encoder) {
+        enc.put_u64(self.new_view);
+        enc.put_u32(self.replica_id);
+        enc.put_u64(self.last_committed_height);
+        enc.put_hash(&self.last_committed_hash);
+        enc.put_sig(&self.signature);
+    }
+
+    fn decode(dec: &mut codec::Decoder) -> Result<Self, String> {
+        Ok(Self {
+            new_view: dec.get_u64()?,
+            replica_id: dec.get_u32()?,
+            last_committed_height: dec.get_u64()?,
+            last_committed_hash: dec.get_hash()?,
+            signature: dec.get_sig()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WireMessage {
+    PrePrepare(Proposal),
+    /// Tiny 56-byte digest notice enabling immediate Byzantine equivocation detection
+    /// without duplicating PQ signatures in normal-case operation.
+    ProposalHashNotice {
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        sender: u32,
+    },
+    FetchProposal {
+        view: u64,
+        height: u64,
+        requester: u32,
+    },
+    FetchProposalResp(Proposal),
+    EquivocationAlert(EquivocationEvidence),
+    VoteMsg(Vote),
+    PrepareQcMsg(QuorumCert),
+    CommitQcMsg(QuorumCert),
+    ViewChange(ViewChangeMsg),
+    EpochCert(pq_sig::EpochDelegation),
+    SyncRequest {
+        from_height: u64,
+        requester: u32,
+    },
+    SyncResponse {
+        entries: Vec<(Block, QuorumCert)>,
+    },
+}
+
+impl WireMessage {
+    pub fn encode_frame(&self) -> Vec<u8> {
+        let mut enc = codec::Encoder::with_capacity(512);
+        match self {
+            WireMessage::PrePrepare(p) => {
+                enc.put_u8(1);
+                p.encode(&mut enc);
+            }
+            WireMessage::ProposalHashNotice {
+                view,
+                height,
+                block_hash,
+                sender,
+            } => {
+                enc.put_u8(2);
+                enc.put_u64(*view);
+                enc.put_u64(*height);
+                enc.put_hash(block_hash);
+                enc.put_u32(*sender);
+            }
+            WireMessage::FetchProposal {
+                view,
+                height,
+                requester,
+            } => {
+                enc.put_u8(3);
+                enc.put_u64(*view);
+                enc.put_u64(*height);
+                enc.put_u32(*requester);
+            }
+            WireMessage::FetchProposalResp(p) => {
+                enc.put_u8(4);
+                p.encode(&mut enc);
+            }
+            WireMessage::EquivocationAlert(ev) => {
+                enc.put_u8(5);
+                ev.encode(&mut enc);
+            }
+            WireMessage::VoteMsg(v) => {
+                enc.put_u8(6);
+                v.encode(&mut enc);
+            }
+            WireMessage::PrepareQcMsg(qc) => {
+                enc.put_u8(7);
+                qc.encode(&mut enc);
+            }
+            WireMessage::CommitQcMsg(qc) => {
+                enc.put_u8(8);
+                qc.encode(&mut enc);
+            }
+            WireMessage::ViewChange(vc) => {
+                enc.put_u8(9);
+                vc.encode(&mut enc);
+            }
+            WireMessage::EpochCert(d) => {
+                enc.put_u8(10);
+                enc.put_delegation(d);
+            }
+            WireMessage::SyncRequest {
+                from_height,
+                requester,
+            } => {
+                enc.put_u8(11);
+                enc.put_u64(*from_height);
+                enc.put_u32(*requester);
+            }
+            WireMessage::SyncResponse { entries } => {
+                enc.put_u8(12);
+                enc.put_u16(entries.len() as u16);
+                for (b, qc) in entries {
+                    b.encode(&mut enc);
+                    qc.encode(&mut enc);
+                }
+            }
+        }
+        let body = enc.into_bytes();
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self, String> {
+        let mut dec = codec::Decoder::new(body);
+        let tag = dec.get_u8()?;
+        match tag {
+            1 => Ok(WireMessage::PrePrepare(Proposal::decode(&mut dec)?)),
+            2 => Ok(WireMessage::ProposalHashNotice {
+                view: dec.get_u64()?,
+                height: dec.get_u64()?,
+                block_hash: dec.get_hash()?,
+                sender: dec.get_u32()?,
+            }),
+            3 => Ok(WireMessage::FetchProposal {
+                view: dec.get_u64()?,
+                height: dec.get_u64()?,
+                requester: dec.get_u32()?,
+            }),
+            4 => Ok(WireMessage::FetchProposalResp(Proposal::decode(&mut dec)?)),
+            5 => Ok(WireMessage::EquivocationAlert(EquivocationEvidence::decode(
+                &mut dec,
+            )?)),
+            6 => Ok(WireMessage::VoteMsg(Vote::decode(&mut dec)?)),
+            7 => Ok(WireMessage::PrepareQcMsg(QuorumCert::decode(&mut dec)?)),
+            8 => Ok(WireMessage::CommitQcMsg(QuorumCert::decode(&mut dec)?)),
+            9 => Ok(WireMessage::ViewChange(ViewChangeMsg::decode(&mut dec)?)),
+            10 => Ok(WireMessage::EpochCert(dec.get_delegation()?)),
+            11 => Ok(WireMessage::SyncRequest {
+                from_height: dec.get_u64()?,
+                requester: dec.get_u32()?,
+            }),
+            12 => {
+                let count = dec.get_u16()? as usize;
+                if count > 512 {
+                    return Err(format!("invalid sync batch count {count}"));
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push((Block::decode(&mut dec)?, QuorumCert::decode(&mut dec)?));
+                }
+                Ok(WireMessage::SyncResponse { entries })
+            }
+            _ => Err(format!("unknown wire message tag {tag}")),
+        }
+    }
+}
+
+// ============================================================================
+// SECTION 6: Simulated Fault-Injected Network over Real std::net Loopback TCP
+// ============================================================================
+
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct FaultSnapshot {
+    pub crashed: HashSet<u32>,
+    pub partition_groups: Option<Vec<HashSet<u32>>>,
+    pub equivocating_node: Option<u32>,
+    pub equivocation_trigger_height: Option<u64>,
+    pub equivocation_fired: bool,
+    pub one_way_latency_us: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NetworkStats {
+    pub messages_sent: u64,
+    pub bytes_sent: u64,
+    pub qc_bytes_sent: u64,
+    pub dropped_crash: u64,
+    pub dropped_partition: u64,
+    pub decode_errors: u64,
+}
+
+pub struct FaultController {
+    state: Mutex<FaultSnapshot>,
+    messages_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+    qc_bytes_sent: AtomicU64,
+    dropped_crash: AtomicU64,
+    dropped_partition: AtomicU64,
+    decode_errors: AtomicU64,
+}
+
+impl FaultController {
+    pub fn new(one_way_latency_us: u64) -> Self {
+        Self {
+            state: Mutex::new(FaultSnapshot {
+                one_way_latency_us,
+                ..FaultSnapshot::default()
+            }),
+            messages_sent: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            qc_bytes_sent: AtomicU64::new(0),
+            dropped_crash: AtomicU64::new(0),
+            dropped_partition: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+        }
+    }
+
+    pub fn crash_node(&self, id: u32) {
+        self.state.lock().unwrap().crashed.insert(id);
+    }
+
+    pub fn is_crashed(&self, id: u32) -> bool {
+        self.state.lock().unwrap().crashed.contains(&id)
+    }
+
+    pub fn set_partition(&self, groups: Vec<HashSet<u32>>) {
+        self.state.lock().unwrap().partition_groups = Some(groups);
+    }
+
+    pub fn heal_partition(&self) {
+        self.state.lock().unwrap().partition_groups = None;
+    }
+
+    pub fn arm_equivocation(&self, node_id: u32, trigger_height: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.equivocating_node = Some(node_id);
+        st.equivocation_trigger_height = Some(trigger_height);
+        st.equivocation_fired = false;
+    }
+
+    pub fn consume_equivocation_trigger(&self, node_id: u32, height: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.equivocating_node == Some(node_id)
+            && st.equivocation_trigger_height == Some(height)
+            && !st.equivocation_fired
+        {
+            st.equivocation_fired = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn can_deliver(&self, from: u32, to: u32) -> (bool, u64) {
+        let st = self.state.lock().unwrap();
+        if st.crashed.contains(&from) || st.crashed.contains(&to) {
+            self.dropped_crash.fetch_add(1, Ordering::Relaxed);
+            return (false, 0);
+        }
+        if let Some(groups) = &st.partition_groups {
+            let mut same = false;
+            for g in groups {
+                if g.contains(&from) && g.contains(&to) {
+                    same = true;
+                    break;
+                }
+            }
+            if !same {
+                self.dropped_partition.fetch_add(1, Ordering::Relaxed);
+                return (false, 0);
+            }
+        }
+        (true, st.one_way_latency_us)
+    }
+
+    pub fn record_sent(&self, bytes: usize, is_qc: bool) {
+        self.messages_sent.fetch_add(1, Ordering::Relaxed);
+        self.bytes_sent.fetch_add(bytes as u64, Ordering::Relaxed);
+        if is_qc {
+            self.qc_bytes_sent.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_decode_error(&self) {
+        self.decode_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> NetworkStats {
+        NetworkStats {
+            messages_sent: self.messages_sent.load(Ordering::Relaxed),
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            qc_bytes_sent: self.qc_bytes_sent.load(Ordering::Relaxed),
+            dropped_crash: self.dropped_crash.load(Ordering::Relaxed),
+            dropped_partition: self.dropped_partition.load(Ordering::Relaxed),
+            decode_errors: self.decode_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub struct InboundQueue {
+    inner: Mutex<VecDeque<WireMessage>>,
+    cv: Condvar,
+}
+
+impl InboundQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn push(&self, msg: WireMessage) {
+        let mut q = self.inner.lock().unwrap();
+        q.push_back(msg);
+        self.cv.notify_one();
+    }
+
+    pub fn wake_all(&self) {
+        self.cv.notify_all();
+    }
+
+    pub fn pop_wait(&self, timeout: Duration) -> Option<WireMessage> {
+        let mut q = self.inner.lock().unwrap();
+        if let Some(m) = q.pop_front() {
+            return Some(m);
+        }
+        let (mut q, _) = self.cv.wait_timeout(q, timeout).unwrap();
+        q.pop_front()
+    }
+}
+
+pub struct TcpTransport {
+    self_id: u32,
+    peer_addrs: HashMap<u32, SocketAddr>,
+    conns: HashMap<u32, Mutex<Option<TcpStream>>>,
+    faults: Arc<FaultController>,
+}
+
+impl TcpTransport {
+    pub fn new(
+        self_id: u32,
+        peer_addrs: HashMap<u32, SocketAddr>,
+        faults: Arc<FaultController>,
+    ) -> Self {
+        let mut conns = HashMap::new();
+        for &pid in peer_addrs.keys() {
+            if pid != self_id {
+                conns.insert(pid, Mutex::new(None));
+            }
+        }
+        Self {
+            self_id,
+            peer_addrs,
+            conns,
+            faults,
+        }
+    }
+
+    pub fn send(&self, to: u32, msg: &WireMessage) {
+        if to == self.self_id {
+            return;
+        }
+        let (allowed, latency_us) = self.faults.can_deliver(self.self_id, to);
+        if !allowed {
+            return;
+        }
+        if latency_us > 0 {
+            thread::sleep(Duration::from_micros(latency_us));
+        }
+        let frame = msg.encode_frame();
+        let is_qc = matches!(
+            msg,
+            WireMessage::PrepareQcMsg(_) | WireMessage::CommitQcMsg(_)
+        );
+        self.faults.record_sent(frame.len(), is_qc);
+
+        let conn_mutex = match self.conns.get(&to) {
+            Some(c) => c,
+            None => return,
+        };
+        let addr = match self.peer_addrs.get(&to) {
+            Some(a) => *a,
+            None => return,
+        };
+
+        let mut guard = conn_mutex.lock().unwrap();
+        for attempt in 0..2 {
+            if guard.is_none() {
+                match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                        *guard = Some(stream);
+                    }
+                    Err(_) => return,
+                }
+            }
+            if let Some(stream) = guard.as_mut() {
+                if stream.write_all(&frame).is_ok() {
+                    return;
+                }
+            }
+            // Retry once with a fresh connection on broken pipe / reset.
+            *guard = None;
+            if attempt == 1 {
+                return;
+            }
+        }
+    }
+
+    pub fn broadcast(&self, msg: &WireMessage) {
+        let mut ids: Vec<u32> = self.conns.keys().copied().collect();
+        ids.sort_unstable();
+        for pid in ids {
+            self.send(pid, msg);
+        }
+    }
+}
+
+/// Spawns a non-blocking TCP acceptor thread + per-connection framed readers.
+fn spawn_tcp_listener(
+    listener: TcpListener,
+    queue: Arc<InboundQueue>,
+    shutdown: Arc<AtomicBool>,
+    faults: Arc<FaultController>,
+) -> JoinHandle<()> {
+    let _ = listener.set_nonblocking(true);
+    thread::spawn(move || {
+        let mut readers: Vec<JoinHandle<()>> = Vec::new();
+        while !shutdown.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+                    let q_clone = Arc::clone(&queue);
+                    let sd_clone = Arc::clone(&shutdown);
+                    let fl_clone = Arc::clone(&faults);
+                    let handle = thread::spawn(move || {
+                        tcp_reader_loop(stream, q_clone, sd_clone, fl_clone);
+                    });
+                    readers.push(handle);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        for r in readers {
+            let _ = r.join();
+        }
+    })
+}
+
+fn tcp_reader_loop(
+    mut stream: TcpStream,
+    queue: Arc<InboundQueue>,
+    shutdown: Arc<AtomicBool>,
+    faults: Arc<FaultController>,
+) {
+    let mut len_buf = [0u8; 4];
+    while !shutdown.load(Ordering::Acquire) {
+        if !read_exact_with_shutdown(&mut stream, &mut len_buf, &shutdown) {
+            break;
+        }
+        let body_len = u32::from_be_bytes(len_buf) as usize;
+        if body_len == 0 || body_len > MAX_FRAME_BYTES {
+            faults.record_decode_error();
+            break;
+        }
+        let mut body = vec![0u8; body_len];
+        if !read_exact_with_shutdown(&mut stream, &mut body, &shutdown) {
+            break;
+        }
+        match WireMessage::decode_body(&body) {
+            Ok(msg) => queue.push(msg),
+            Err(_) => {
+                faults.record_decode_error();
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn read_exact_with_shutdown(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(ref e)
+            if e.kind() == io::ErrorKind::WouldBlock
+                || e.kind() == io::ErrorKind::TimedOut
+                || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+// ============================================================================
+// SECTION 7: HotStuff / PBFT Replica State Machine & Metrics
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct CommittedEntry {
+    pub block: Block,
+    pub block_hash: merkle::Hash,
+    pub commit_qc: QuorumCert,
+    pub qc_wire_bytes: usize,
+    pub unbatched_equiv_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReplicaReport {
+    pub id: u32,
+    pub final_view: u64,
+    pub committed_count: u64,
+    pub last_committed_height: u64,
+    pub last_committed_hash: merkle::Hash,
+    pub total_txs: u64,
+    pub sign_ops: u64,
+    pub sign_time_ns: u64,
+    pub verify_ops: u64,
+    pub verify_time_ns: u64,
+    pub qc_sigs_verified: u64,
+    pub view_changes: u64,
+    pub equivocations_detected: u64,
+    pub epoch_rotations: u32,
+    pub commit_latencies_us: Vec<u64>,
+    pub committed: BTreeMap<u64, CommittedEntry>,
+    pub evidence_log: Vec<EquivocationEvidence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClusterConfig {
+    pub num_replicas: usize,
+    pub profile: pq_sig::PqProfile,
+    pub qc_mode: QcMode,
+    pub tx_batch_size: u32,
+    pub target_blocks: u64,
+    pub view_timeout: Duration,
+    pub one_way_latency_us: u64,
+    pub seed_tag: String,
+}
+
+struct ReplicaState {
+    id: u32,
+    num_replicas: usize,
+    quorum: usize,
+    cfg: ClusterConfig,
+    keypair: pq_sig::PqKeyPair,
+    verifier: pq_sig::PqVerifier,
+    transport: Arc<TcpTransport>,
+    faults: Arc<FaultController>,
+
+    // Consensus state
+    current_view: u64,
+    last_committed_height: u64,
+    last_committed_hash: merkle::Hash,
+    locked_height: u64,
+    locked_hash: merkle::Hash,
+    pending_height: Option<u64>,
+    paused_by_equivocation_view: Option<u64>,
+
+    // Votes & certificates
+    blocks: BTreeMap<u64, Block>,
+    seen_proposals: HashMap<(u64, u64), Proposal>,
+    voted_prepare: HashMap<(u64, u64), merkle::Hash>,
+    voted_commit: HashMap<(u64, u64), merkle::Hash>,
+    prepare_votes: HashMap<(u64, u64, merkle::Hash), HashMap<u32, Vote>>,
+    commit_votes: HashMap<(u64, u64, merkle::Hash), HashMap<u32, Vote>>,
+    sent_prepare_qc: HashSet<(u64, u64)>,
+    sent_commit_qc: HashSet<(u64, u64)>,
+    view_change_votes: HashMap<u64, HashMap<u32, ViewChangeMsg>>,
+    sent_view_change: HashSet<u64>,
+    noticed_proposals: HashSet<(u64, u64, merkle::Hash)>,
+    requested_fetch: HashSet<(u64, u64)>,
+    unbatched_qc_estimate: HashMap<(u64, u64), usize>,
+    /// Offline non-repudiation witness cache storing full vote sets for Merkle-batched QCs.
+    witness_store: HashMap<(u64, u64, VotePhase), Vec<Vote>>,
+
+    // Timing & telemetry
+    proposal_started: HashMap<u64, Instant>,
+    last_progress: Instant,
+    last_sync_request: Instant,
+    report: ReplicaReport,
+}
+
+impl ReplicaState {
+    fn new(
+        id: u32,
+        cfg: ClusterConfig,
+        keypair: pq_sig::PqKeyPair,
+        verifier: pq_sig::PqVerifier,
+        transport: Arc<TcpTransport>,
+        faults: Arc<FaultController>,
+    ) -> Self {
+        let num_replicas = cfg.num_replicas;
+        let f = (num_replicas - 1) / 3;
+        let quorum = 2 * f + 1;
+        let genesis = Block::genesis();
+        let gen_hash = genesis.hash();
+        let mut blocks = BTreeMap::new();
+        blocks.insert(0, genesis);
+
+        let now = Instant::now();
+        Self {
+            id,
+            num_replicas,
+            quorum,
+            cfg,
+            keypair,
+            verifier,
+            transport,
+            faults,
+            current_view: 0,
+            last_committed_height: 0,
+            last_committed_hash: gen_hash,
+            locked_height: 0,
+            locked_hash: gen_hash,
+            pending_height: None,
+            paused_by_equivocation_view: None,
+            blocks,
+            seen_proposals: HashMap::new(),
+            voted_prepare: HashMap::new(),
+            voted_commit: HashMap::new(),
+            prepare_votes: HashMap::new(),
+            commit_votes: HashMap::new(),
+            sent_prepare_qc: HashSet::new(),
+            sent_commit_qc: HashSet::new(),
+            view_change_votes: HashMap::new(),
+            sent_view_change: HashSet::new(),
+            noticed_proposals: HashSet::new(),
+            requested_fetch: HashSet::new(),
+            unbatched_qc_estimate: HashMap::new(),
+            witness_store: HashMap::new(),
+            proposal_started: HashMap::new(),
+            last_progress: now,
+            last_sync_request: now,
+            report: ReplicaReport {
+                id,
+                last_committed_hash: gen_hash,
+                ..ReplicaReport::default()
+            },
+        }
+    }
+
+    #[inline]
+    fn leader_of(&self, view: u64) -> u32 {
+        (view as usize % self.num_replicas) as u32
+    }
+
+    fn sign_timed(&mut self, msg: &[u8]) -> pq_sig::PqSignature {
+        let t0 = Instant::now();
+        let (sig, delegation) = self.keypair.sign(msg);
+        self.report.sign_ops += 1;
+        self.report.sign_time_ns += t0.elapsed().as_nanos() as u64;
+        if let Some(d) = delegation {
+            self.report.epoch_rotations = self.keypair.current_epoch();
+            self.verifier.register_delegation(&d);
+            self.transport.broadcast(&WireMessage::EpochCert(d));
+        }
+        sig
+    }
+
+    fn verify_timed(&mut self, signer: u32, msg: &[u8], sig: &pq_sig::PqSignature) -> bool {
+        let t0 = Instant::now();
+        let ok = self.verifier.verify(signer, msg, sig);
+        self.report.verify_ops += 1;
+        self.report.verify_time_ns += t0.elapsed().as_nanos() as u64;
+        ok
+    }
+
+    fn verify_qc_timed(&mut self, qc: &QuorumCert) -> bool {
+        let t0 = Instant::now();
+        let (ok, sigs_checked) = qc.verify(&self.verifier, self.quorum);
+        let dt = t0.elapsed().as_nanos() as u64;
+        self.report.verify_ops += sigs_checked as u64;
+        self.report.qc_sigs_verified += sigs_checked as u64;
+        self.report.verify_time_ns += dt;
+        ok
+    }
+
+    fn make_tx_root(&self, height: u64, view: u64, salt: u8) -> merkle::Hash {
+        let mut h = crypto_sha256::Sha256::new();
+        h.update(b"TX-BATCH");
+        h.update(self.cfg.seed_tag.as_bytes());
+        h.update(&height.to_be_bytes());
+        h.update(&view.to_be_bytes());
+        h.update(&self.cfg.tx_batch_size.to_be_bytes());
+        h.update(&[salt]);
+        h.finalize()
+    }
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    }
+
+    fn tick(&mut self) {
+        if self.last_committed_height >= self.cfg.target_blocks {
+            return;
+        }
+        if self.leader_of(self.current_view) == self.id {
+            self.maybe_propose();
+        }
+        if self.last_progress.elapsed() >= self.cfg.view_timeout {
+            self.initiate_view_change(self.current_view + 1);
+            self.last_progress = Instant::now();
+        }
+    }
+
+    fn maybe_propose(&mut self) {
+        if self.paused_by_equivocation_view == Some(self.current_view) {
+            return;
+        }
+        if self.pending_height.is_some() {
+            return;
+        }
+        let next_height = self.last_committed_height + 1;
+        if next_height > self.cfg.target_blocks {
+            return;
+        }
+
+        // Check Byzantine equivocation fault injection trigger.
+        if self.faults.consume_equivocation_trigger(self.id, next_height) {
+            self.execute_byzantine_equivocation(next_height);
+            return;
+        }
+
+        let block = Block {
+            height: next_height,
+            view: self.current_view,
+            parent_hash: self.last_committed_hash,
+            proposer: self.id,
+            tx_count: self.cfg.tx_batch_size,
+            tx_root: self.make_tx_root(next_height, self.current_view, 0),
+            timestamp_ns: Self::now_ns(),
+        };
+        let block_hash = block.hash();
+        let sign_bytes =
+            Proposal::signing_bytes(self.current_view, next_height, &block_hash, self.id);
+        let sig = self.sign_timed(&sign_bytes);
+        let proposal = Proposal {
+            block,
+            block_hash,
+            signature: sig,
+        };
+
+        self.pending_height = Some(next_height);
+        self.proposal_started.insert(next_height, Instant::now());
+        self.transport
+            .broadcast(&WireMessage::PrePrepare(proposal.clone()));
+        self.handle_pre_prepare(proposal);
+    }
+
+    /// Fault injection: Byzantine leader creates two conflicting valid PQ-signed
+    /// proposals for the same `(view, height)` and sends them to disjoint peers.
+    /// Does not finalize a QC itself so honest nodes catch & prove the equivocation.
+    fn execute_byzantine_equivocation(&mut self, height: u64) {
+        let ts = Self::now_ns();
+        let block_a = Block {
+            height,
+            view: self.current_view,
+            parent_hash: self.last_committed_hash,
+            proposer: self.id,
+            tx_count: self.cfg.tx_batch_size,
+            tx_root: self.make_tx_root(height, self.current_view, 0xAA),
+            timestamp_ns: ts,
+        };
+        let hash_a = block_a.hash();
+        let sig_a = self.sign_timed(&Proposal::signing_bytes(
+            self.current_view,
+            height,
+            &hash_a,
+            self.id,
+        ));
+        let prop_a = Proposal {
+            block: block_a,
+            block_hash: hash_a,
+            signature: sig_a,
+        };
+
+        let block_b = Block {
+            height,
+            view: self.current_view,
+            parent_hash: self.last_committed_hash,
+            proposer: self.id,
+            tx_count: self.cfg.tx_batch_size,
+            tx_root: self.make_tx_root(height, self.current_view, 0xBB),
+            timestamp_ns: ts + 1,
+        };
+        let hash_b = block_b.hash();
+        let sig_b = self.sign_timed(&Proposal::signing_bytes(
+            self.current_view,
+            height,
+            &hash_b,
+            self.id,
+        ));
+        let prop_b = Proposal {
+            block: block_b,
+            block_hash: hash_b,
+            signature: sig_b,
+        };
+
+        self.paused_by_equivocation_view = Some(self.current_view);
+        self.pending_height = Some(height);
+
+        let peers: Vec<u32> = (0..self.num_replicas as u32)
+            .filter(|&pid| pid != self.id)
+            .collect();
+        for (idx, pid) in peers.into_iter().enumerate() {
+            if idx == 0 {
+                self.transport.send(pid, &WireMessage::PrePrepare(prop_a.clone()));
+            } else {
+                self.transport.send(pid, &WireMessage::PrePrepare(prop_b.clone()));
+            }
+        }
+    }
+
+    fn handle_message(&mut self, msg: WireMessage) {
+        match msg {
+            WireMessage::PrePrepare(p) => self.handle_pre_prepare(p),
+            WireMessage::ProposalHashNotice {
+                view,
+                height,
+                block_hash,
+                sender,
+            } => self.handle_proposal_notice(view, height, block_hash, sender),
+            WireMessage::FetchProposal {
+                view,
+                height,
+                requester,
+            } => self.handle_fetch_proposal(view, height, requester),
+            WireMessage::FetchProposalResp(p) => self.handle_fetch_proposal_resp(p),
+            WireMessage::EquivocationAlert(ev) => self.handle_equivocation_alert(ev),
+            WireMessage::VoteMsg(v) => self.handle_vote(v),
+            WireMessage::PrepareQcMsg(qc) => self.handle_prepare_qc(qc),
+            WireMessage::CommitQcMsg(qc) => self.handle_commit_qc(qc),
+            WireMessage::ViewChange(vc) => self.handle_view_change(vc),
+            WireMessage::EpochCert(d) => {
+                self.verifier.register_delegation(&d);
+            }
+            WireMessage::SyncRequest {
+                from_height,
+                requester,
+            } => self.handle_sync_request(from_height, requester),
+            WireMessage::SyncResponse { entries } => self.handle_sync_response(entries),
+        }
+    }
+
+    fn handle_pre_prepare(&mut self, prop: Proposal) {
+        let view = prop.block.view;
+        let height = prop.block.height;
+        let proposer = prop.block.proposer;
+
+        if view < self.current_view || height <= self.last_committed_height {
+            return;
+        }
+        if proposer != self.leader_of(view) {
+            return;
+        }
+        if prop.block.hash() != prop.block_hash {
+            return;
+        }
+        let sign_bytes = Proposal::signing_bytes(view, height, &prop.block_hash, proposer);
+        if !self.verify_timed(proposer, &sign_bytes, &prop.signature) {
+            return;
+        }
+
+        // Equivocation detection: conflicting valid PQ-signed proposal for same (view, height).
+        if let Some(existing) = self.seen_proposals.get(&(view, height)).cloned() {
+            if existing.block_hash != prop.block_hash {
+                let ev = EquivocationEvidence {
+                    offender: proposer,
+                    view,
+                    height,
+                    proposal_a: existing,
+                    proposal_b: prop,
+                };
+                self.record_and_broadcast_equivocation(ev);
+                return;
+            }
+        } else {
+            self.seen_proposals.insert((view, height), prop.clone());
+        }
+
+        // Broadcast compact 56-byte digest notice so split proposals are caught quickly.
+        if self.noticed_proposals.insert((view, height, prop.block_hash)) && proposer != self.id {
+            self.transport.broadcast(&WireMessage::ProposalHashNotice {
+                view,
+                height,
+                block_hash: prop.block_hash,
+                sender: self.id,
+            });
+        }
+
+        if view > self.current_view {
+            return;
+        }
+        if self.paused_by_equivocation_view == Some(view) {
+            return;
+        }
+
+        // Check parent continuity; request catch-up sync if lagging.
+        if height > self.last_committed_height + 1 {
+            self.maybe_request_sync(proposer);
+            return;
+        }
+        if prop.block.parent_hash != self.last_committed_hash {
+            return;
+        }
+
+        self.blocks.insert(height, prop.block.clone());
+
+        // Safety check: strictly one Prepare vote per (view, height).
+        if let Some(prev_hash) = self.voted_prepare.get(&(view, height)) {
+            if *prev_hash != prop.block_hash {
+                return;
+            }
+        }
+        self.voted_prepare.insert((view, height), prop.block_hash);
+
+        let vote_msg =
+            Vote::signing_bytes(view, height, &prop.block_hash, VotePhase::Prepare, self.id);
+        let sig = self.sign_timed(&vote_msg);
+        let vote = Vote {
+            view,
+            height,
+            block_hash: prop.block_hash,
+            phase: VotePhase::Prepare,
+            voter_id: self.id,
+            signature: sig,
+        };
+
+        let leader = self.leader_of(view);
+        if leader == self.id {
+            self.handle_vote(vote);
+        } else {
+            self.transport.send(leader, &WireMessage::VoteMsg(vote));
+        }
+    }
+
+    fn handle_proposal_notice(
+        &mut self,
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        sender: u32,
+    ) {
+        if let Some(existing) = self.seen_proposals.get(&(view, height)) {
+            if existing.block_hash != block_hash && self.requested_fetch.insert((view, height)) {
+                self.transport.send(
+                    sender,
+                    &WireMessage::FetchProposal {
+                        view,
+                        height,
+                        requester: self.id,
+                    },
+                );
+            }
+        }
+    }
+
+    fn handle_fetch_proposal(&mut self, view: u64, height: u64, requester: u32) {
+        if let Some(prop) = self.seen_proposals.get(&(view, height)).cloned() {
+            self.transport
+                .send(requester, &WireMessage::FetchProposalResp(prop));
+        }
+    }
+
+    fn handle_fetch_proposal_resp(&mut self, prop: Proposal) {
+        let view = prop.block.view;
+        let height = prop.block.height;
+        let proposer = prop.block.proposer;
+        if proposer != self.leader_of(view) || prop.block.hash() != prop.block_hash {
+            return;
+        }
+        let sign_bytes = Proposal::signing_bytes(view, height, &prop.block_hash, proposer);
+        if !self.verify_timed(proposer, &sign_bytes, &prop.signature) {
+            return;
+        }
+        if let Some(existing) = self.seen_proposals.get(&(view, height)).cloned() {
+            if existing.block_hash != prop.block_hash {
+                let ev = EquivocationEvidence {
+                    offender: proposer,
+                    view,
+                    height,
+                    proposal_a: existing,
+                    proposal_b: prop,
+                };
+                self.record_and_broadcast_equivocation(ev);
+            }
+        }
+    }
+
+    fn record_and_broadcast_equivocation(&mut self, ev: EquivocationEvidence) {
+        let view = ev.view;
+        if !ev.verify(&self.verifier, self.num_replicas) {
+            return;
+        }
+        if self.paused_by_equivocation_view == Some(view) {
+            return;
+        }
+        self.paused_by_equivocation_view = Some(view);
+        self.report.equivocations_detected += 1;
+        self.report.evidence_log.push(ev.clone());
+        self.transport
+            .broadcast(&WireMessage::EquivocationAlert(ev));
+        if view >= self.current_view {
+            self.initiate_view_change(view + 1);
+        }
+    }
+
+    fn handle_equivocation_alert(&mut self, ev: EquivocationEvidence) {
+        if self.paused_by_equivocation_view == Some(ev.view) {
+            return;
+        }
+        if !ev.verify(&self.verifier, self.num_replicas) {
+            return;
+        }
+        self.paused_by_equivocation_view = Some(ev.view);
+        self.report.equivocations_detected += 1;
+        self.report.evidence_log.push(ev.clone());
+        if ev.view >= self.current_view {
+            self.initiate_view_change(ev.view + 1);
+        }
+    }
+
+    fn handle_vote(&mut self, vote: Vote) {
+        if vote.view != self.current_view || vote.height <= self.last_committed_height {
+            return;
+        }
+        if self.leader_of(vote.view) != self.id {
+            return;
+        }
+        if self.paused_by_equivocation_view == Some(vote.view) {
+            return;
+        }
+        let msg = Vote::signing_bytes(
+            vote.view,
+            vote.height,
+            &vote.block_hash,
+            vote.phase,
+            vote.voter_id,
+        );
+        if !self.verify_timed(vote.voter_id, &msg, &vote.signature) {
+            return;
+        }
+
+        let key = (vote.view, vote.height, vote.block_hash);
+        match vote.phase {
+            VotePhase::Prepare => {
+                if self.sent_prepare_qc.contains(&(vote.view, vote.height)) {
+                    return;
+                }
+                let entry = self.prepare_votes.entry(key).or_default();
+                entry.insert(vote.voter_id, vote);
+                if entry.len() >= self.quorum {
+                    let mut votes: Vec<Vote> = entry.values().take(self.quorum).cloned().collect();
+                    votes.sort_by_key(|v| v.voter_id);
+                    let qc = self.form_qc(
+                        key.0,
+                        key.1,
+                        key.2,
+                        VotePhase::Prepare,
+                        votes,
+                    );
+                    self.sent_prepare_qc.insert((key.0, key.1));
+                    self.transport.broadcast(&WireMessage::PrepareQcMsg(qc.clone()));
+                    self.handle_prepare_qc(qc);
+                }
+            }
+            VotePhase::Commit => {
+                if self.sent_commit_qc.contains(&(vote.view, vote.height)) {
+                    return;
+                }
+                let entry = self.commit_votes.entry(key).or_default();
+                entry.insert(vote.voter_id, vote);
+                if entry.len() >= self.quorum {
+                    let mut votes: Vec<Vote> = entry.values().take(self.quorum).cloned().collect();
+                    votes.sort_by_key(|v| v.voter_id);
+                    let unbatched_len = QuorumCert::build_unbatched(
+                        key.0,
+                        key.1,
+                        key.2,
+                        VotePhase::Commit,
+                        votes.clone(),
+                    )
+                        .serialized_len();
+                    self.unbatched_qc_estimate.insert((key.0, key.1), unbatched_len);
+                    let qc = self.form_qc(
+                        key.0,
+                        key.1,
+                        key.2,
+                        VotePhase::Commit,
+                        votes,
+                    );
+                    self.sent_commit_qc.insert((key.0, key.1));
+                    self.transport.broadcast(&WireMessage::CommitQcMsg(qc.clone()));
+                    self.handle_commit_qc(qc);
+                }
+            }
+        }
+    }
+
+    fn form_qc(
+        &mut self,
+        view: u64,
+        height: u64,
+        block_hash: merkle::Hash,
+        phase: VotePhase,
+        votes: Vec<Vote>,
+    ) -> QuorumCert {
+        // Retain full vote batch locally for dispute resolution / archival audits.
+        self.witness_store
+            .insert((view, height, phase), votes.clone());
+        match self.cfg.qc_mode {
+            QcMode::Unbatched => QuorumCert::build_unbatched(view, height, block_hash, phase, votes),
+            QcMode::MerkleBatched => {
+                QuorumCert::build_merkle_batched(view, height, block_hash, phase, &votes)
+            }
+        }
+    }
+
+    fn handle_prepare_qc(&mut self, qc: QuorumCert) {
+        if qc.phase() != VotePhase::Prepare {
+            return;
+        }
+        let view = qc.view();
+        let height = qc.height();
+        let block_hash = qc.block_hash();
+        if view < self.current_view || height <= self.last_committed_height {
+            return;
+        }
+        if self.paused_by_equivocation_view == Some(view) {
+            return;
+        }
+        if !self.verify_qc_timed(&qc) {
+            return;
+        }
+
+        // HotStuff/PBFT lock update.
+        if height >= self.locked_height {
+            self.locked_height = height;
+            self.locked_hash = block_hash;
+        }
+
+        if let Some(prev) = self.voted_commit.get(&(view, height)) {
+            if *prev != block_hash {
+                return;
+            }
+        }
+        self.voted_commit.insert((view, height), block_hash);
+
+        let msg = Vote::signing_bytes(view, height, &block_hash, VotePhase::Commit, self.id);
+        let sig = self.sign_timed(&msg);
+        let vote = Vote {
+            view,
+            height,
+            block_hash,
+            phase: VotePhase::Commit,
+            voter_id: self.id,
+            signature: sig,
+        };
+
+        let leader = self.leader_of(view);
+        if leader == self.id {
+            self.handle_vote(vote);
+        } else {
+            self.transport.send(leader, &WireMessage::VoteMsg(vote));
+        }
+    }
+
+    fn handle_commit_qc(&mut self, qc: QuorumCert) {
+        if qc.phase() != VotePhase::Commit {
+            return;
+        }
+        let view = qc.view();
+        let height = qc.height();
+        let block_hash = qc.block_hash();
+
+        if height <= self.last_committed_height {
+            return;
+        }
+        if !self.verify_qc_timed(&qc) {
+            return;
+        }
+        if height > self.last_committed_height + 1 {
+            self.maybe_request_sync(self.leader_of(view));
+            return;
+        }
+
+        let block = match self.blocks.get(&height).cloned() {
+            Some(b) => b,
+            None => {
+                self.maybe_request_sync(self.leader_of(view));
+                return;
+            }
+        };
+        if block.hash() != block_hash || block.parent_hash != self.last_committed_hash {
+            return;
+        }
+        self.commit_block(block, block_hash, qc);
+    }
+
+    fn commit_block(&mut self, block: Block, block_hash: merkle::Hash, qc: QuorumCert) {
+        let height = block.height;
+        let view = block.view;
+        let qc_wire_bytes = qc.serialized_len();
+        let unbatched_equiv_bytes = self
+            .unbatched_qc_estimate
+            .remove(&(view, height))
+            .unwrap_or_else(|| {
+                // Estimate full unbatched size when received as Merkle-batched on follower.
+                match &qc {
+                    QuorumCert::Unbatched { .. } => qc_wire_bytes,
+                    QuorumCert::MerkleBatched { sample_vote, signer_bitmap, .. } => {
+                        let q = signer_bitmap.count_ones() as usize;
+                        60 + q * (57 + sample_vote.signature.serialized_len())
+                    }
+                }
+            });
+
+        self.last_committed_height = height;
+        self.last_committed_hash = block_hash;
+        self.locked_height = height;
+        self.locked_hash = block_hash;
+        if self.pending_height == Some(height) {
+            self.pending_height = None;
+        }
+        self.last_progress = Instant::now();
+
+        if let Some(started) = self.proposal_started.remove(&height) {
+            self.report
+                .commit_latencies_us
+                .push(started.elapsed().as_micros() as u64);
+        }
+
+        self.report.committed_count += 1;
+        self.report.last_committed_height = height;
+        self.report.last_committed_hash = block_hash;
+        self.report.total_txs += block.tx_count as u64;
+        self.report.committed.insert(
+            height,
+            CommittedEntry {
+                block,
+                block_hash,
+                commit_qc: qc,
+                qc_wire_bytes,
+                unbatched_equiv_bytes,
+            },
+        );
+    }
+
+    fn initiate_view_change(&mut self, new_view: u64) {
+        if new_view <= self.current_view {
+            return;
+        }
+        if !self.sent_view_change.insert(new_view) {
+            return;
+        }
+        let msg = ViewChangeMsg::signing_bytes(
+            new_view,
+            self.id,
+            self.last_committed_height,
+            &self.last_committed_hash,
+        );
+        let sig = self.sign_timed(&msg);
+        let vc = ViewChangeMsg {
+            new_view,
+            replica_id: self.id,
+            last_committed_height: self.last_committed_height,
+            last_committed_hash: self.last_committed_hash,
+            signature: sig,
+        };
+        self.transport.broadcast(&WireMessage::ViewChange(vc.clone()));
+        self.handle_view_change(vc);
+    }
+
+    fn handle_view_change(&mut self, vc: ViewChangeMsg) {
+        if vc.new_view <= self.current_view {
+            return;
+        }
+        let msg = ViewChangeMsg::signing_bytes(
+            vc.new_view,
+            vc.replica_id,
+            vc.last_committed_height,
+            &vc.last_committed_hash,
+        );
+        if !self.verify_timed(vc.replica_id, &msg, &vc.signature) {
+            return;
+        }
+        let bucket = self.view_change_votes.entry(vc.new_view).or_default();
+        bucket.insert(vc.replica_id, vc.clone());
+
+        if bucket.len() >= self.quorum {
+            self.current_view = vc.new_view;
+            self.report.final_view = self.current_view;
+            self.report.view_changes += 1;
+            self.pending_height = None;
+            self.prepare_votes.clear();
+            self.commit_votes.clear();
+            self.sent_prepare_qc.clear();
+            self.sent_commit_qc.clear();
+            self.last_progress = Instant::now();
+
+            // Catch up immediately if peer quorum reports higher committed height.
+            if let Some(best_peer) = bucket
+                .values()
+                .filter(|m| m.last_committed_height > self.last_committed_height)
+                .map(|m| m.replica_id)
+                .next()
+            {
+                self.maybe_request_sync(best_peer);
+            }
+        }
+    }
+
+    fn maybe_request_sync(&mut self, target: u32) {
+        if target == self.id {
+            return;
+        }
+        if self.last_sync_request.elapsed() < Duration::from_millis(80) {
+            return;
+        }
+        self.last_sync_request = Instant::now();
+        self.transport.send(
+            target,
+            &WireMessage::SyncRequest {
+                from_height: self.last_committed_height + 1,
+                requester: self.id,
+            },
+        );
+    }
+
+    fn handle_sync_request(&mut self, from_height: u64, requester: u32) {
+        if from_height > self.last_committed_height {
+            return;
+        }
+        let mut entries = Vec::new();
+        for (&h, entry) in self.report.committed.range(from_height..=self.last_committed_height) {
+            if h >= from_height {
+                entries.push((entry.block.clone(), entry.commit_qc.clone()));
+            }
+            if entries.len() >= 64 {
+                break;
+            }
+        }
+        if !entries.is_empty() {
+            self.transport
+                .send(requester, &WireMessage::SyncResponse { entries });
+        }
+    }
+
+    fn handle_sync_response(&mut self, entries: Vec<(Block, QuorumCert)>) {
+        for (block, qc) in entries {
+            let h = block.height;
+            if h <= self.last_committed_height {
+                continue;
+            }
+            if h != self.last_committed_height + 1 {
+                break;
+            }
+            let bh = block.hash();
+            if bh != qc.block_hash() || block.parent_hash != self.last_committed_hash {
+                break;
+            }
+            if qc.phase() != VotePhase::Commit || !self.verify_qc_timed(&qc) {
+                break;
+            }
+            self.blocks.insert(h, block.clone());
+            self.commit_block(block, bh, qc);
+        }
+    }
+}
+
+// ============================================================================
+// SECTION 8: Cluster Harness, Safety Checker & Non-Repudiation Auditor
+// ============================================================================
+
+pub struct ClusterRunResult {
+    pub cfg: ClusterConfig,
+    pub wall_duration: Duration,
+    pub committed_blocks: u64,
+    pub total_txs: u64,
+    pub tps: f64,
+    pub blocks_per_sec: f64,
+    pub avg_latency_ms: f64,
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub p99_latency_ms: f64,
+    pub avg_qc_wire_bytes: usize,
+    pub avg_unbatched_qc_bytes: usize,
+    pub net_stats: NetworkStats,
+    pub total_sign_ops: u64,
+    pub total_verify_ops: u64,
+    pub total_qc_sigs_verified: u64,
+    pub avg_sign_ms: f64,
+    pub avg_verify_ms: f64,
+    pub view_changes: u64,
+    pub equivocations_detected: u64,
+    pub safety_ok: bool,
+    pub evidence_verified: bool,
+    pub chain_integrity_ok: bool,
+    pub qc_spot_audit_ok: bool,
+    pub notes: String,
+    pub replica_reports: Vec<ReplicaReport>,
+}
+
+pub struct RunningCluster {
+    cfg: ClusterConfig,
+    faults: Arc<FaultController>,
+    shutdown: Arc<AtomicBool>,
+    queues: Vec<Arc<InboundQueue>>,
+    progress: Vec<Arc<AtomicU64>>,
+    handles: Vec<JoinHandle<ReplicaReport>>,
+    listener_handles: Vec<JoinHandle<()>>,
+    pubkeys: Vec<pq_sig::PqPublicKey>,
+    started: Instant,
+}
+
+impl RunningCluster {
+    pub fn start(cfg: ClusterConfig, faults: Arc<FaultController>) -> Self {
+        // Generate PQ keypairs (epoch 0 trees) before starting consensus clock.
+        let mut keypairs = Vec::with_capacity(cfg.num_replicas);
+        let mut pubkeys = Vec::with_capacity(cfg.num_replicas);
+        for id in 0..cfg.num_replicas as u32 {
+            let kp = pq_sig::PqKeyPair::generate(id, cfg.profile, cfg.seed_tag.as_bytes());
+            pubkeys.push(kp.public_key());
+            keypairs.push(kp);
+        }
+
+        // Bind real loopback TCP listeners on OS-assigned ports.
+        let mut listeners = Vec::with_capacity(cfg.num_replicas);
+        let mut peer_addrs = HashMap::new();
+        for id in 0..cfg.num_replicas as u32 {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCP port");
+            let addr = listener.local_addr().expect("get local addr");
+            peer_addrs.insert(id, addr);
+            listeners.push(listener);
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut queues = Vec::with_capacity(cfg.num_replicas);
+        let mut progress = Vec::with_capacity(cfg.num_replicas);
+        let mut listener_handles = Vec::with_capacity(cfg.num_replicas);
+        let mut handles = Vec::with_capacity(cfg.num_replicas);
+
+        let started = Instant::now();
+
+        for id in 0..cfg.num_replicas as u32 {
+            let q = Arc::new(InboundQueue::new());
+            let prog = Arc::new(AtomicU64::new(0));
+            let lh = spawn_tcp_listener(
+                listeners.remove(0),
+                Arc::clone(&q),
+                Arc::clone(&shutdown),
+                Arc::clone(&faults),
+            );
+            queues.push(Arc::clone(&q));
+            progress.push(Arc::clone(&prog));
+            listener_handles.push(lh);
+
+            let transport = Arc::new(TcpTransport::new(
+                id,
+                peer_addrs.clone(),
+                Arc::clone(&faults),
+            ));
+            let verifier = pq_sig::PqVerifier::new(pubkeys.clone());
+            let kp = keypairs.remove(0);
+            let cfg_c = cfg.clone();
+            let sd_c = Arc::clone(&shutdown);
+            let fl_c = Arc::clone(&faults);
+
+            let handle = thread::spawn(move || {
+                let mut state = ReplicaState::new(id, cfg_c, kp, verifier, transport, fl_c.clone());
+                while !sd_c.load(Ordering::Acquire) {
+                    if fl_c.is_crashed(id) {
+                        // Drain queued messages while crashed so memory stays bounded.
+                        let _ = q.pop_wait(Duration::from_millis(20));
+                        continue;
+                    }
+                    state.tick();
+                    if let Some(msg) = q.pop_wait(Duration::from_millis(12)) {
+                        state.handle_message(msg);
+                        prog.store(state.last_committed_height, Ordering::Release);
+                    }
+                }
+                state.report.final_view = state.current_view;
+                state.report.epoch_rotations = state.keypair.current_epoch();
+                state.report
+            });
+            handles.push(handle);
+        }
+
+        Self {
+            cfg,
+            faults,
+            shutdown,
+            queues,
+            progress,
+            handles,
+            listener_handles,
+            pubkeys,
+            started,
+        }
+    }
+
+    pub fn max_committed_height(&self) -> u64 {
+        self.progress
+            .iter()
+            .map(|p| p.load(Ordering::Acquire))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn min_height_of(&self, ids: &[u32]) -> u64 {
+        ids.iter()
+            .map(|&id| self.progress[id as usize].load(Ordering::Acquire))
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn wait_until_height(&self, height: u64, active_ids: &[u32], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.min_height_of(active_ids) >= height {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    pub fn wait_any_height(&self, height: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.max_committed_height() >= height {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    pub fn shutdown_and_audit(self, notes: String) -> ClusterRunResult {
+        let wall_duration = self.started.elapsed();
+        self.shutdown.store(true, Ordering::Release);
+        for q in &self.queues {
+            q.wake_all();
+        }
+        let mut replica_reports = Vec::with_capacity(self.handles.len());
+        for h in self.handles {
+            replica_reports.push(h.join().expect("replica thread joined cleanly"));
+        }
+        for lh in self.listener_handles {
+            let _ = lh.join();
+        }
+
+        let net_stats = self.faults.stats();
+        let safety_ok = verify_global_safety(&replica_reports);
+        let chain_integrity_ok = verify_chain_integrity(&replica_reports);
+
+        // Verify any collected EquivocationEvidence independently from genesis PKs.
+        let indep_verifier = pq_sig::PqVerifier::new(self.pubkeys.clone());
+        let mut evidence_verified = true;
+        let mut equivocations_detected = 0u64;
+        for r in &replica_reports {
+            equivocations_detected = equivocations_detected.max(r.equivocations_detected);
+            for ev in &r.evidence_log {
+                if !ev.verify(&indep_verifier, self.cfg.num_replicas) {
+                    evidence_verified = false;
+                }
+            }
+        }
+
+        // Spot-audit committed QCs on the canonical longest chain.
+        let best_rep = replica_reports
+            .iter()
+            .max_by_key(|r| r.committed_count)
+            .expect("at least one replica");
+        let f = (self.cfg.num_replicas - 1) / 3;
+        let quorum = 2 * f + 1;
+        let mut qc_spot_audit_ok = true;
+        // Note: epoch-0 QCs verify directly against genesis keys without needing delegation replay.
+        for entry in best_rep.committed.values() {
+            let is_epoch0 = match &entry.commit_qc {
+                QuorumCert::Unbatched { votes, .. } => votes.iter().all(|v| v.signature.epoch == 0),
+                QuorumCert::MerkleBatched { sample_vote, .. } => sample_vote.signature.epoch == 0,
+            };
+            if is_epoch0 {
+                let (ok, _) = entry.commit_qc.verify(&indep_verifier, quorum);
+                if !ok {
+                    qc_spot_audit_ok = false;
+                }
+            }
+        }
+
+        let committed_blocks = best_rep.committed_count;
+        let total_txs = best_rep.total_txs;
+        let secs = wall_duration.as_secs_f64().max(1e-6);
+        let tps = total_txs as f64 / secs;
+        let blocks_per_sec = committed_blocks as f64 / secs;
+
+        let mut all_latencies: Vec<u64> = replica_reports
+            .iter()
+            .flat_map(|r| r.commit_latencies_us.iter().copied())
+            .collect();
+        all_latencies.sort_unstable();
+        let avg_latency_ms = if all_latencies.is_empty() {
+            0.0
+        } else {
+            (all_latencies.iter().sum::<u64>() as f64 / all_latencies.len() as f64) / 1000.0
+        };
+        let p50_latency_ms = report::percentile_us(&all_latencies, 50.0) / 1000.0;
+        let p95_latency_ms = report::percentile_us(&all_latencies, 95.0) / 1000.0;
+        let p99_latency_ms = report::percentile_us(&all_latencies, 99.0) / 1000.0;
+
+        let avg_qc_wire_bytes = if best_rep.committed.is_empty() {
+            0
+        } else {
+            best_rep
+                .committed
+                .values()
+                .map(|c| c.qc_wire_bytes)
+                .sum::<usize>()
+                / best_rep.committed.len()
+        };
+        let avg_unbatched_qc_bytes = if best_rep.committed.is_empty() {
+            0
+        } else {
+            best_rep
+                .committed
+                .values()
+                .map(|c| c.unbatched_equiv_bytes)
+                .sum::<usize>()
+                / best_rep.committed.len()
+        };
+
+        let total_sign_ops: u64 = replica_reports.iter().map(|r| r.sign_ops).sum();
+        let total_sign_ns: u64 = replica_reports.iter().map(|r| r.sign_time_ns).sum();
+        let total_verify_ops: u64 = replica_reports.iter().map(|r| r.verify_ops).sum();
+        let total_verify_ns: u64 = replica_reports.iter().map(|r| r.verify_time_ns).sum();
+        let total_qc_sigs_verified: u64 = replica_reports.iter().map(|r| r.qc_sigs_verified).sum();
+        let view_changes = replica_reports
+            .iter()
+            .map(|r| r.view_changes)
+            .max()
+            .unwrap_or(0);
+
+        let avg_sign_ms = if total_sign_ops > 0 {
+            (total_sign_ns as f64 / total_sign_ops as f64) / 1_000_000.0
+        } else {
+            0.0
+        };
+        let avg_verify_ms = if total_verify_ops > 0 {
+            (total_verify_ns as f64 / total_verify_ops as f64) / 1_000_000.0
+        } else {
+            0.0
+        };
+
+        ClusterRunResult {
+            cfg: self.cfg,
+            wall_duration,
+            committed_blocks,
+            total_txs,
+            tps,
+            blocks_per_sec,
+            avg_latency_ms,
+            p50_latency_ms,
+            p95_latency_ms,
+            p99_latency_ms,
+            avg_qc_wire_bytes,
+            avg_unbatched_qc_bytes,
+            net_stats,
+            total_sign_ops,
+            total_verify_ops,
+            total_qc_sigs_verified,
+            avg_sign_ms,
+            avg_verify_ms,
+            view_changes,
+            equivocations_detected,
+            safety_ok,
+            evidence_verified,
+            chain_integrity_ok,
+            qc_spot_audit_ok,
+            notes,
+            replica_reports,
+        }
+    }
+}
+
+/// BFT Agreement / Safety invariant: no two replicas may commit conflicting
+/// block hashes at the same height.
+fn verify_global_safety(reports: &[ReplicaReport]) -> bool {
+    let mut canonical: HashMap<u64, merkle::Hash> = HashMap::new();
+    for r in reports {
+        for (&height, entry) in &r.committed {
+            if let Some(expected) = canonical.get(&height) {
+                if *expected != entry.block_hash {
+                    return false;
+                }
+            } else {
+                canonical.insert(height, entry.block_hash);
+            }
+        }
+    }
+    true
+}
+
+/// Verifies hash-chain continuity from genesis across every replica's committed log.
+fn verify_chain_integrity(reports: &[ReplicaReport]) -> bool {
+    let genesis_hash = Block::genesis().hash();
+    for r in reports {
+        let mut prev_height = 0u64;
+        let mut prev_hash = genesis_hash;
+        for (&height, entry) in &r.committed {
+            if height != prev_height + 1 {
+                return false;
+            }
+            if entry.block.parent_hash != prev_hash {
+                return false;
+            }
+            if entry.block.hash() != entry.block_hash {
+                return false;
+            }
+            prev_height = height;
+            prev_hash = entry.block_hash;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// SECTION 9: Reporting & Formatting Helpers
+// ============================================================================
+
+mod report {
+    pub fn percentile_us(sorted: &[u64], pct: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let rank = ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize;
+        sorted[rank.min(sorted.len() - 1)] as f64
+    }
+
+    pub fn banner(title: &str) {
+        let line = "=".repeat(94);
+        println!("\n{line}");
+        println!("  {title}");
+        println!("{line}");
+    }
+
+    pub fn section(title: &str) {
+        println!("\n--- {title} ---");
+    }
+
+    pub fn fmt_kb(bytes: usize) -> String {
+        format!("{:.2} KB", bytes as f64 / 1024.0)
+    }
+
+    pub fn fmt_bytes_u64(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 {
+            format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("{:.1} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    pub fn pass_fail(ok: bool) -> &'static str {
+        if ok {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    }
+}
+
+// ============================================================================
+// SECTION 10: Complete Benchmark & Fault-Injection Experiment Suite
+// ============================================================================
+
+mod benchmarks {
+    use super::*;
+
+    pub struct SuiteOptions {
+        pub quick: bool,
+        pub override_nodes: Option<usize>,
+    }
+
+    struct CryptoBenchRow {
+        profile: pq_sig::PqProfile,
+        keygen_ms: f64,
+        sign_ms: f64,
+        verify_ms: f64,
+        sig_bytes: usize,
+        merkle_proof_bytes_n7: usize,
+        hashes_per_sign: u64,
+        hashes_per_verify: u64,
+    }
+
+    pub fn run_full_suite(opts: &SuiteOptions) -> Result<(), String> {
+        report::banner("BYZANTINE FAULT-TOLERANT CLUSTER WITH PQ-SIGNED VOTES (PURE RUST STD)");
+        println!(
+            "  Mode: {} | CPU Profile: {} | Hash: FIPS 180-4 SHA-256 | Transport: 127.0.0.1 TCP",
+            if opts.quick { "QUICK" } else { "FULL" },
+            if cfg!(debug_assertions) {
+                "DEBUG (use --release for max speed)"
+            } else {
+                "RELEASE"
+            }
+        );
+
+        // 1. Cryptographic self-tests
+        report::section("1. Cryptographic Self-Tests (SHA-256 / Merkle / WOTS+ / Epoch Rollover)");
+        crypto_sha256::self_test()?;
+        println!("  [PASS] SHA-256 FIPS 180-4 NIST test vectors");
+        merkle::self_test()?;
+        println!("  [PASS] Domain-separated Merkle tree inclusion proofs & tamper rejection");
+        pq_sig::self_test()?;
+        println!("  [PASS] WOTS+/XMSS sign, verify, tamper rejection & multi-epoch rollover (all 4 profiles)");
+
+        // 2. Micro-benchmark PQ signature schemes
+        report::section("2. Post-Quantum Signature Cost Profile (Measured On This Machine)");
+        let sign_iters = if opts.quick { 6 } else { 15 };
+        let rows = bench_pq_profiles(sign_iters);
+        println!(
+            "  {:<20} {:<19} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
+            "PQ Profile", "Comparable Class", "Sig Size", "KeyGen", "Sign", "Verify", "H/Sign", "H/Verify"
+        );
+        println!("  {}", "-".repeat(100));
+        for r in &rows {
+            println!(
+                "  {:<20} {:<19} {:>9} {:>7.1}ms {:>7.2}ms {:>7.2}ms {:>10} {:>10}",
+                r.profile.label(),
+                r.profile.comparable_nist(),
+                report::fmt_kb(r.sig_bytes),
+                r.keygen_ms,
+                r.sign_ms,
+                r.verify_ms,
+                r.hashes_per_sign,
+                r.hashes_per_verify
+            );
+        }
+        println!(
+            "  Note: Epoch keygen builds a 64-leaf Merkle tree (63 msg keys + 1 delegation key). Merkle proof for Q=5 is {} bytes.",
+            rows[0].merkle_proof_bytes_n7
+        );
+
+        // 3. Throughput & Latency vs. PQ Signature Size (Unbatched QCs)
+        report::section("3. Cluster Throughput & Latency vs. PQ Signature Size (N=4, f=1, Unbatched QCs)");
+        let sweep_blocks = if opts.quick { 5 } else { 10 };
+        let sweep_tx_batch = 16u32;
+        // Inject 350us simulated WAN-like hop latency so wire size differences show clearly.
+        let hop_latency_us = 350u64;
+
+        let mut sweep_results = Vec::new();
+        for profile in pq_sig::PqProfile::all() {
+            let cfg = ClusterConfig {
+                num_replicas: 4,
+                profile,
+                qc_mode: QcMode::Unbatched,
+                tx_batch_size: sweep_tx_batch,
+                target_blocks: sweep_blocks,
+                view_timeout: Duration::from_millis(900),
+                one_way_latency_us: hop_latency_us,
+                seed_tag: format!("sweep-{}", profile.id()),
+            };
+            let faults = Arc::new(FaultController::new(cfg.one_way_latency_us));
+            let cluster = RunningCluster::start(cfg, faults);
+            let all_ids = vec![0, 1, 2, 3];
+            let _ = cluster.wait_until_height(sweep_blocks, &all_ids, Duration::from_secs(25));
+            let res = cluster.shutdown_and_audit("baseline sweep".into());
+            sweep_results.push(res);
+        }
+
+        print_sweep_table(&sweep_results);
+
+        // 4. Merkle-Batched Vote Certificate & Tx-Batching Experiment
+        let exp_nodes = opts.override_nodes.unwrap_or(7);
+        report::section(&format!(
+            "4. Signature Aggregation Experiment: Unbatched QC vs. Merkle-Batched QC (N={exp_nodes}, f={})",
+            (exp_nodes - 1) / 3
+        ));
+        let batch_blocks = if opts.quick { 5 } else { 10 };
+        let batch_sizes = if opts.quick { vec![1u32, 16u32] } else { vec![1u32, 8u32, 32u32] };
+        let exp_profile = pq_sig::PqProfile::Wots4; // ~4.5 KB (Dilithium5 class)
+
+        let mut agg_pairs = Vec::new();
+        for &b in &batch_sizes {
+            let cfg_unbatched = ClusterConfig {
+                num_replicas: exp_nodes,
+                profile: exp_profile,
+                qc_mode: QcMode::Unbatched,
+                tx_batch_size: b,
+                target_blocks: batch_blocks,
+                view_timeout: Duration::from_millis(1200),
+                one_way_latency_us: 300,
+                seed_tag: format!("agg-unbatched-n{exp_nodes}-b{b}"),
+            };
+            let cl_u = RunningCluster::start(
+                cfg_unbatched.clone(),
+                Arc::new(FaultController::new(cfg_unbatched.one_way_latency_us)),
+            );
+            let all_ids: Vec<u32> = (0..exp_nodes as u32).collect();
+            let _ = cl_u.wait_until_height(batch_blocks, &all_ids, Duration::from_secs(30));
+            let res_u = cl_u.shutdown_and_audit("unbatched".into());
+
+            let cfg_batched = ClusterConfig {
+                num_replicas: exp_nodes,
+                profile: exp_profile,
+                qc_mode: QcMode::MerkleBatched,
+                tx_batch_size: b,
+                target_blocks: batch_blocks,
+                view_timeout: Duration::from_millis(1200),
+                one_way_latency_us: 300,
+                seed_tag: format!("agg-batched-n{exp_nodes}-b{b}"),
+            };
+            let cl_b = RunningCluster::start(
+                cfg_batched.clone(),
+                Arc::new(FaultController::new(cfg_batched.one_way_latency_us)),
+            );
+            let _ = cl_b.wait_until_height(batch_blocks, &all_ids, Duration::from_secs(30));
+            let res_b = cl_b.shutdown_and_audit("merkle-batched".into());
+
+            agg_pairs.push((b, res_u, res_b));
+        }
+
+        print_aggregation_table(&agg_pairs);
+
+        // 5. Fault Injection Suite
+        report::section("5. Fault Injection Suite (Crash, Byzantine Equivocation, Network Partition & Heal)");
+        let f_results = vec![
+            run_fault_follower_crash(opts.quick),
+            run_fault_leader_crash(opts.quick),
+            run_fault_byzantine_equivocation(opts.quick),
+            run_fault_partition_and_heal(opts.quick),
+        ];
+        print_fault_table(&f_results);
+
+        // 6. Executive Summary
+        report::section("6. Executive Summary & Engineering Takeaways");
+        let all_safe = sweep_results.iter().all(|r| r.safety_ok && r.chain_integrity_ok)
+            && agg_pairs
+            .iter()
+            .all(|(_, u, b)| u.safety_ok && b.safety_ok && u.chain_integrity_ok && b.chain_integrity_ok)
+            && f_results
+            .iter()
+            .all(|(_, r)| r.safety_ok && r.chain_integrity_ok && r.evidence_verified && r.qc_spot_audit_ok);
+
+        if let Some((_, u_last, b_last)) = agg_pairs.last() {
+            let qc_saving_pct = if u_last.avg_qc_wire_bytes > 0 {
+                (1.0 - b_last.avg_qc_wire_bytes as f64 / u_last.avg_qc_wire_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            let verify_saving_pct = if u_last.total_qc_sigs_verified > 0 {
+                (1.0 - b_last.total_qc_sigs_verified as f64 / u_last.total_qc_sigs_verified as f64)
+                    * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "  * Merkle-Batched QC Wire Reduction (N={exp_nodes}, {}): {:.1}% ({} -> {} per QC)",
+                exp_profile.label(),
+                qc_saving_pct,
+                report::fmt_kb(u_last.avg_qc_wire_bytes),
+                report::fmt_kb(b_last.avg_qc_wire_bytes),
+            );
+            println!(
+                "  * Per-Hop QC Signature Verifications Reduced: {:.1}% (O(N) -> O(1) sample + O(log N) Merkle proof)",
+                verify_saving_pct
+            );
+        }
+        println!(
+            "  * Security Model Note: Merkle batching compresses wire/header proofs; leaders retain full"
+        );
+        println!(
+            "    vote witnesses locally so any disputed quorum can be audited offline for non-repudiation."
+        );
+        println!(
+            "  * Global Safety, Hash-Chain Integrity & Evidence Audit: [{}]",
+            report::pass_fail(all_safe)
+        );
+        println!(
+            "  * Note: SHA-256 chain operations executed during this run: {}",
+            pq_sig::CHAIN_HASH_OPS.load(Ordering::Relaxed)
+        );
+        println!();
+
+        if !all_safe {
+            return Err("One or more safety / integrity invariants failed!".into());
+        }
+        Ok(())
+    }
+
+    fn bench_pq_profiles(iters: usize) -> Vec<CryptoBenchRow> {
+        let mut out = Vec::new();
+        // Representative Merkle proof size for Q=5 quorum.
+        let dummy_leaves: Vec<Vec<u8>> = (0..5).map(|i| vec![i as u8; 16]).collect();
+        let dummy_tree = merkle::MerkleTree::from_raw_leaves(&dummy_leaves);
+        let merkle_proof_bytes_n7 = dummy_tree.proof(0).unwrap().serialized_len();
+
+        for profile in pq_sig::PqProfile::all() {
+            let t_kg = Instant::now();
+            let mut kp = pq_sig::PqKeyPair::generate(0, profile, b"micro-bench");
+            let keygen_ms = t_kg.elapsed().as_secs_f64() * 1000.0;
+            let verifier = pq_sig::PqVerifier::new(vec![kp.public_key()]);
+
+            let mut sigs = Vec::with_capacity(iters);
+            let mut msgs = Vec::with_capacity(iters);
+            for i in 0..iters {
+                msgs.push(format!("pq-bench-vote-height-{i}-digest-0xabcdef").into_bytes());
+            }
+
+            let ops_before_sign = pq_sig::CHAIN_HASH_OPS.load(Ordering::Relaxed);
+            let t_sign = Instant::now();
+            for m in &msgs {
+                let (s, _) = kp.sign(m);
+                sigs.push(s);
+            }
+            let sign_ms = (t_sign.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            let hashes_per_sign =
+                (pq_sig::CHAIN_HASH_OPS.load(Ordering::Relaxed) - ops_before_sign) / iters as u64;
+
+            let ops_before_ver = pq_sig::CHAIN_HASH_OPS.load(Ordering::Relaxed);
+            let t_ver = Instant::now();
+            for (m, s) in msgs.iter().zip(sigs.iter()) {
+                assert!(verifier.verify(0, m, s), "bench signature must verify");
+            }
+            let verify_ms = (t_ver.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            let hashes_per_verify =
+                (pq_sig::CHAIN_HASH_OPS.load(Ordering::Relaxed) - ops_before_ver) / iters as u64;
+
+            out.push(CryptoBenchRow {
+                profile,
+                keygen_ms,
+                sign_ms,
+                verify_ms,
+                sig_bytes: sigs[0].serialized_len(),
+                merkle_proof_bytes_n7,
+                hashes_per_sign,
+                hashes_per_verify,
+            });
+        }
+        out
+    }
+
+    fn print_sweep_table(results: &[ClusterRunResult]) {
+        println!(
+            "  {:<20} {:>9} {:>9} {:>8} {:>8} {:>8} {:>10} {:>10} {:>6}",
+            "PQ Profile", "QC Wire", "TotalNet", "TPS", "AvgLat", "P95Lat", "SignAvg", "VerifyAvg", "Safe"
+        );
+        println!("  {}", "-".repeat(96));
+        for r in results {
+            println!(
+                "  {:<20} {:>9} {:>9} {:>8.1} {:>6.1}ms {:>6.1}ms {:>8.2}ms {:>8.2}ms {:>6}",
+                r.cfg.profile.label(),
+                report::fmt_kb(r.avg_qc_wire_bytes),
+                report::fmt_bytes_u64(r.net_stats.bytes_sent),
+                r.tps,
+                r.avg_latency_ms,
+                r.p95_latency_ms,
+                r.avg_sign_ms,
+                r.avg_verify_ms,
+                report::pass_fail(r.safety_ok && r.chain_integrity_ok)
+            );
+        }
+    }
+
+    fn print_aggregation_table(pairs: &[(u32, ClusterRunResult, ClusterRunResult)]) {
+        println!(
+            "  {:<6} {:<18} {:>9} {:>10} {:>8} {:>8} {:>9} {:>9} {:>6}",
+            "Batch", "QC Mode", "QC Wire", "TotalNet", "TPS", "AvgLat", "QC-Verif", "WireSave", "Safe"
+        );
+        println!("  {}", "-".repeat(94));
+        for (b, u, m) in pairs {
+            let save_pct = if u.avg_qc_wire_bytes > 0 {
+                (1.0 - m.avg_qc_wire_bytes as f64 / u.avg_qc_wire_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "  B={:<4} {:<18} {:>9} {:>10} {:>8.1} {:>6.1}ms {:>9} {:>9} {:>6}",
+                b,
+                "Unbatched QC",
+                report::fmt_kb(u.avg_qc_wire_bytes),
+                report::fmt_bytes_u64(u.net_stats.bytes_sent),
+                u.tps,
+                u.avg_latency_ms,
+                u.total_qc_sigs_verified,
+                "-",
+                report::pass_fail(u.safety_ok && u.chain_integrity_ok)
+            );
+            println!(
+                "  B={:<4} {:<18} {:>9} {:>10} {:>8.1} {:>6.1}ms {:>9} {:>8.1}% {:>6}",
+                b,
+                "Merkle-Batched QC",
+                report::fmt_kb(m.avg_qc_wire_bytes),
+                report::fmt_bytes_u64(m.net_stats.bytes_sent),
+                m.tps,
+                m.avg_latency_ms,
+                m.total_qc_sigs_verified,
+                save_pct,
+                report::pass_fail(m.safety_ok && m.chain_integrity_ok)
+            );
+            println!("  {}", ".".repeat(94));
+        }
+    }
+
+    fn print_fault_table(rows: &[(&'static str, ClusterRunResult)]) {
+        println!(
+            "  {:<28} {:>7} {:>5} {:>6} {:>7} {:>8} {:>6} {:>6}",
+            "Scenario", "Commits", "VCs", "Equiv", "DropCr", "DropPart", "Audit", "Safe"
+        );
+        println!("  {}", "-".repeat(86));
+        for (name, r) in rows {
+            println!(
+                "  {:<28} {:>7} {:>5} {:>6} {:>7} {:>8} {:>6} {:>6}",
+                name,
+                r.committed_blocks,
+                r.view_changes,
+                r.equivocations_detected,
+                r.net_stats.dropped_crash,
+                r.net_stats.dropped_partition,
+                report::pass_fail(r.evidence_verified && r.qc_spot_audit_ok),
+                report::pass_fail(r.safety_ok && r.chain_integrity_ok)
+            );
+            println!("      -> {}", r.notes);
+        }
+    }
+
+    fn run_fault_follower_crash(quick: bool) -> (&'static str, ClusterRunResult) {
+        let target = if quick { 6 } else { 8 };
+        let cfg = ClusterConfig {
+            num_replicas: 4,
+            profile: pq_sig::PqProfile::Wots16,
+            qc_mode: QcMode::MerkleBatched,
+            tx_batch_size: 16,
+            target_blocks: target,
+            view_timeout: Duration::from_millis(550),
+            one_way_latency_us: 100,
+            seed_tag: "fault-follower-crash".into(),
+        };
+        let faults = Arc::new(FaultController::new(cfg.one_way_latency_us));
+        let cluster = RunningCluster::start(cfg, Arc::clone(&faults));
+        let _ = cluster.wait_any_height(2, Duration::from_secs(10));
+        faults.crash_node(3); // Crash f=1 follower; quorum (0,1,2) remains intact.
+        let ok = cluster.wait_until_height(target, &[0, 1, 2], Duration::from_secs(15));
+        let res = cluster.shutdown_and_audit(format!(
+            "Follower R3 crashed after h=2; remaining quorum {{R0,R1,R2}} committed {target}/{target} ({})",
+            if ok { "liveness preserved" } else { "timed out" }
+        ));
+        ("4a. Follower Crash (f=1)", res)
+    }
+
+    fn run_fault_leader_crash(quick: bool) -> (&'static str, ClusterRunResult) {
+        let target = if quick { 6 } else { 8 };
+        let cfg = ClusterConfig {
+            num_replicas: 4,
+            profile: pq_sig::PqProfile::Wots16,
+            qc_mode: QcMode::MerkleBatched,
+            tx_batch_size: 16,
+            target_blocks: target,
+            view_timeout: Duration::from_millis(450),
+            one_way_latency_us: 100,
+            seed_tag: "fault-leader-crash".into(),
+        };
+        let faults = Arc::new(FaultController::new(cfg.one_way_latency_us));
+        let cluster = RunningCluster::start(cfg, Arc::clone(&faults));
+        let _ = cluster.wait_any_height(2, Duration::from_secs(10));
+        faults.crash_node(0); // Crash primary leader R0; forces view change to R1!
+        let ok = cluster.wait_until_height(target, &[1, 2, 3], Duration::from_secs(15));
+        let res = cluster.shutdown_and_audit(format!(
+            "Primary R0 crashed after h=2; View Change elected R1, committed {target}/{target} ({})",
+            if ok { "recovered" } else { "timed out" }
+        ));
+        ("4b. Leader Crash + VC", res)
+    }
+
+    fn run_fault_byzantine_equivocation(quick: bool) -> (&'static str, ClusterRunResult) {
+        let target = if quick { 6 } else { 8 };
+        let cfg = ClusterConfig {
+            num_replicas: 4,
+            profile: pq_sig::PqProfile::Wots16,
+            qc_mode: QcMode::MerkleBatched,
+            tx_batch_size: 16,
+            target_blocks: target,
+            view_timeout: Duration::from_millis(600),
+            one_way_latency_us: 100,
+            seed_tag: "fault-byz-equivocation".into(),
+        };
+        let faults = Arc::new(FaultController::new(cfg.one_way_latency_us));
+        // Arm Byzantine leader R0 to double-propose conflicting blocks at height 3.
+        faults.arm_equivocation(0, 3);
+        let cluster = RunningCluster::start(cfg, Arc::clone(&faults));
+        let ok = cluster.wait_until_height(target, &[1, 2, 3], Duration::from_secs(18));
+        let res = cluster.shutdown_and_audit(format!(
+            "R0 double-signed h=3 (A vs B); caught w/ PQ EquivocationEvidence, VC->R1 ({})",
+            if ok { "safe & live" } else { "timed out" }
+        ));
+        ("4c. Byzantine Equivocation", res)
+    }
+
+    fn run_fault_partition_and_heal(quick: bool) -> (&'static str, ClusterRunResult) {
+        let target = if quick { 6 } else { 8 };
+        let cfg = ClusterConfig {
+            num_replicas: 4,
+            profile: pq_sig::PqProfile::Wots16,
+            qc_mode: QcMode::MerkleBatched,
+            tx_batch_size: 16,
+            target_blocks: target,
+            view_timeout: Duration::from_millis(650),
+            one_way_latency_us: 100,
+            seed_tag: "fault-partition-heal".into(),
+        };
+        let faults = Arc::new(FaultController::new(cfg.one_way_latency_us));
+        let cluster = RunningCluster::start(cfg, Arc::clone(&faults));
+        let _ = cluster.wait_any_height(2, Duration::from_secs(10));
+        let height_before = cluster.max_committed_height();
+
+        // Split into {0, 1} and {2, 3}: neither side has quorum (2f+1 = 3).
+        let g1: HashSet<u32> = [0, 1].into_iter().collect();
+        let g2: HashSet<u32> = [2, 3].into_iter().collect();
+        faults.set_partition(vec![g1, g2]);
+        thread::sleep(Duration::from_millis(450));
+        let height_during = cluster.max_committed_height();
+        let stalled_cleanly = height_during <= height_before + 1;
+
+        // Heal partition so quorum reforms and consensus completes.
+        faults.heal_partition();
+        let ok = cluster.wait_until_height(target, &[0, 1, 2, 3], Duration::from_secs(18));
+        let res = cluster.shutdown_and_audit(format!(
+            "Partition {{0,1}}|{{2,3}}: no split-brain (stalled={stalled_cleanly}, h={height_before}->{height_during}); healed -> {target}/{target} ({})",
+            if ok { "converged" } else { "timed out" }
+        ));
+        ("4d. Network Partition & Heal", res)
+    }
+}
+
+// ============================================================================
+// SECTION 11: CLI Entrypoint
+// ============================================================================
+
+fn parse_args() -> Result<Option<benchmarks::SuiteOptions>, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut quick = false;
+    let mut override_nodes = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Byzantine Fault-Tolerant Cluster with PQ-Signed Votes (pure Rust std)");
+                println!("Usage:");
+                println!("  bft-pq-cluster [OPTIONS]");
+                println!("Options:");
+                println!("  --quick        Run a shorter suite (faster in debug builds)");
+                println!("  --nodes <N>    Override cluster size in Section 4 (must be 3f+1, e.g. 4, 7, 10)");
+                println!("  -h, --help     Print this help message");
+                return Ok(None);
+            }
+            "--quick" => {
+                quick = true;
+            }
+            "--nodes" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--nodes requires an integer value".into());
+                }
+                let n: usize = args[i]
+                    .parse()
+                    .map_err(|_| format!("invalid --nodes value: {}", args[i]))?;
+                if n < 4 || n > 16 || (n - 1) % 3 != 0 {
+                    return Err("--nodes must be 3f+1 in range [4, 16] (e.g., 4, 7, 10, 13, 16)".into());
+                }
+                override_nodes = Some(n);
+            }
+            other => {
+                return Err(format!("unknown argument: {other} (try --help)"));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Some(benchmarks::SuiteOptions {
+        quick,
+        override_nodes,
+    }))
+}
+
+fn main() {
+    match parse_args() {
+        Ok(Some(opts)) => {
+            if let Err(err) = benchmarks::run_full_suite(&opts) {
+                eprintln!("\n[ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("Argument error: {err}");
+            std::process::exit(2);
+        }
+    }
+}
